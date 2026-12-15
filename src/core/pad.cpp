@@ -256,44 +256,11 @@ int PadManager::initialize(struct pad_data_t *pad)
         return 1;
     }
 
-   LOG("PAD Enabling dual shock functions\n");
+    LOG("PAD Enabling dual shock functions\n");
 
-    // Some wireless PS2 receivers (cheap 2.4GHz dongles) break when the pad is forced into
-    // DUALSHOCK+LOCK and then queried for pressure/actuator state. Use UNLOCK for wider
-    // compatibility. (If you need strict lock behavior, restore PAD_MMODE_LOCK.)
-    if (padSetMainMode(pad->port, pad->slot, PAD_MMODE_DUALSHOCK, PAD_MMODE_UNLOCK))
-        ; // do not schedule lock retries for compatibility
-
-    waitReady(pad);
-    tmp = padInfoPressMode(pad->port, pad->slot);
-    LOG("PAD infoPressMode: %d\n", tmp);
-
-    waitReady(pad);
-    tmp = padEnterPressMode(pad->port, pad->slot);
-    LOG("PAD enterPressMode: %d\n", tmp);
-
-    waitReady(pad);
-    pad->actuators = padInfoAct(pad->port, pad->slot, -1, 0);
-    LOG("PAD # of actuators: %d\n", pad->actuators);
-
-    if (pad->actuators != 0) {
-        pad->actAlign[0] = 0; // Enable small engine
-        pad->actAlign[1] = 1; // Enable big engine
-        pad->actAlign[2] = 0xff;
-        pad->actAlign[3] = 0xff;
-        pad->actAlign[4] = 0xff;
-        pad->actAlign[5] = 0xff;
-
-        waitReady(pad);
-        tmp = padSetActAlign(pad->port, pad->slot, pad->actAlign);
-        pad->actAligned = (tmp != 0);
-        LOG("PAD padSetActAlign: %d\n", tmp);
-    } else {
-        LOG("PAD Did not find any actuators.\n");
-    }
-
-    waitReady(pad);
-
+    // Compatibility mode for cheap wireless dongles: do NOT switch mode / enter pressure mode /
+    // query actuators. Some dongles freeze after these calls and only recover on replug.
+    // This keeps menu input working, but disables DS2 pressure/rumble setup.
     return 1;
 }
 

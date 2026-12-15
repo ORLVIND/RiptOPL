@@ -258,10 +258,11 @@ int PadManager::initialize(struct pad_data_t *pad)
 
     LOG("PAD Enabling dual shock functions\n");
 
-    // When using MMODE_LOCK, user cant change mode with Select button. Refused (another request is
-    // running) or failed later, lockRelock() sends it again in a quiet second (see PAD_LOCK_TRIES).
-    if (padSetMainMode(pad->port, pad->slot, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK))
-        lockRequested(pad);
+    // Some wireless PS2 receivers (cheap 2.4GHz dongles) break when the pad is forced into
+    // DUALSHOCK+LOCK and then queried for pressure/actuator state. Use UNLOCK for wider
+    // compatibility. (If you need strict lock behavior, restore PAD_MMODE_LOCK.)
+    if (padSetMainMode(pad->port, pad->slot, PAD_MMODE_DUALSHOCK, PAD_MMODE_UNLOCK))
+        ; // do not schedule lock retries for compatibility
 
     waitReady(pad);
     tmp = padInfoPressMode(pad->port, pad->slot);

@@ -1151,7 +1151,8 @@ int PadManager::start()
     // not queue work against the new one (startOne() below runs initialize() itself).
     padIdleMs_ = 0;
 
-    int maxports = padGetPortMax();
+    // Compatibility: some wireless dongles only work reliably on port 1 / slot 0 and dislike probing.
+    int maxports = 1;
 
     int port; // 0 -> Connector 1, 1 -> Connector 2
     int slot; // Always zero if not using multitap
@@ -1316,3 +1317,4 @@ void padRumbleFlush(void)
 {
     gPads.rumbleFlush();
 }
+

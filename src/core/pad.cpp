@@ -1157,7 +1157,9 @@ int PadManager::start()
     int slot; // Always zero if not using multitap
 
     for (port = 0; port < maxports; ++port) {
-        int maxslots = padGetSlotMax(port);
+        // Compatibility: skip multitap slot probing (some wireless dongles dislike it).
+        // Scan only slot 0 on each port.
+        int maxslots = 1;
 
         // A multitap in port 2 behind a plain pad in port 1 reports 1 + 4 slots: stop at MAX_PADS.
         for (slot = 0; slot < maxslots && padCount_ < MAX_PADS; ++slot) {

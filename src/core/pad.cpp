@@ -256,7 +256,7 @@ int PadManager::initialize(struct pad_data_t *pad)
         return 1;
     }
 
-    LOG("PAD Enabling dual shock functions\n");
+   LOG("PAD Enabling dual shock functions\n");
 
     // Some wireless PS2 receivers (cheap 2.4GHz dongles) break when the pad is forced into
     // DUALSHOCK+LOCK and then queried for pressure/actuator state. Use UNLOCK for wider

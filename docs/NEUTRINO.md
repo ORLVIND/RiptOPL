@@ -30,8 +30,10 @@ choose ESR only for a known ESR-patched disc. Native still rejects DVD-Video.
 Original-disc compatibility is being tracked in
 [Neutrino #206](https://github.com/ps2max32/neutrino/issues/206). ESR requires a
 complete runtime incorporating [Neutrino PR #263](https://github.com/ps2max32/neutrino/pull/263)
-(AllowDVDV, BIOS disc-type hook and corrected IOP memory scan); it was open
-when this feature was written. Both optical routes need readable system and
+(AllowDVDV, BIOS disc-type hook and corrected IOP memory scan). It was open
+when this feature was written; [v1.9.0-beta4](https://github.com/ps2max32/neutrino/releases/tag/v1.9.0-beta4)
+is the first release with it, so standard kits built from beta4 or a later
+release carry it. Both optical routes need readable system and
 compatibility configs. The ESR config must list the three module files in load
 order, and they must be readable and nonempty: `allowdvdv.irx`,
 `cdvdman_esr1.irx`, `cdvdman_esr2.irx`. File presence cannot certify their
@@ -44,11 +46,11 @@ silently substituted.
 
 The original-disc path can send an MMCE GameID notification when the disc ID
 is available and **Send GameID on Launch** (off by default) is enabled for a
-slot. Protected or unavailable cards are skipped. When a notification was sent
-but settling is unconfirmed, an MX4SIO-hosted runtime uses the existing bounded
-settle check on any BDM slot; an MMCE-hosted runtime uses its existing final
-card-readiness check before handoff. Other runtime locations do not incur
-these waits. ESR does not know the GameID until Neutrino initializes the disc.
+slot. Unavailable or VMC-assigned cards are skipped; a runtime on `mcN:` shows
+a non-blocking warning and still notifies the card. An MX4SIO-hosted runtime
+uses the shared-SIO2 settle check on any BDM slot; other runtime locations
+(including `mmceN:`) do not incur proactive card-switch waits. ESR does not
+know the GameID until Neutrino initializes the disc.
 Native controller emulation, RA tracking, per-game VMCs and cheats are not
 promised on these new paths. Physical-console validation is required.
 
@@ -166,13 +168,12 @@ directly.
 
 A custom Neutrino path on the MMCE **mass-storage surface** (`mmceN:`) remains available when MMCE
 switches its emulated memory-card GameID, so a cross-device HDD/USB game can still use MMCE-hosted
-Neutrino while receiving its per-game card switch. When Neutrino is on the `mmceN:` of the slot that
-switches, the launch first waits for that switch to finish (START skips the wait), so neutrino.elf is not
-read while the card swaps.
+Neutrino while receiving its per-game card switch, with no proactive card-switch wait.
 
-Putting Neutrino on the emulated `mcN:` surface of the same MMCE slot is fundamentally different:
-the GameID operation replaces that memory-card view. The existing safety guard remains for that
-specific collision; use `mmceN:` for Neutrino when MMCE GameID switching is required.
+Putting Neutrino on the emulated `mcN:` surface of the same MMCE slot is different:
+a GameID or history-triggered switch can replace that memory-card view. RiptOPL shows a non-blocking
+warning rather than suppressing history or GameID; move Neutrino to `mmceN:` or another device (or
+disable GameID) if the launch fails.
 
 The on-screen row is only a preview. Selecting it opens the full-size path editor, so valid long
 paths are no longer limited to 31 characters.
@@ -265,8 +266,9 @@ carried on this path yet. `bsd-smb.toml` holds the SMB password in plain text, l
 Neutrino's NFS backend, also by [Ronnie Sahlberg (sahlberg)](https://github.com/sahlberg), was merged on
 2026-11-12 in [ps2max32/neutrino PR #240](https://github.com/ps2max32/neutrino/pull/240). It is built on his
 [unfs4](https://github.com/sahlberg/unfs4) (NFS version 4.0): `nfs_ioman.irx` reads the game in Neutrino's
-loader and `nfs_fhi.irx` reads it in the game, read-only. The standard kit build selects
-[Neutrino v1.9.0-beta](https://github.com/ps2max32/neutrino/releases/tag/v1.9.0-beta), which includes
+loader and `nfs_fhi.irx` reads it in the game, read-only. Standard kits take the newest usable published
+Neutrino release (check `neutrino_archive.filename` in `BUILD-MANIFEST.json`); every release since
+[Neutrino v1.9.0-beta](https://github.com/ps2max32/neutrino/releases/tag/v1.9.0-beta) includes
 both modules. An installed folder missing them falls back to the OPL core with a message.
 
 How a game gets there is the same as for SMB:
@@ -603,7 +605,16 @@ When a game's core is **Neutrino**:
   but the current MODE2 and MODE5 entries load as NOP. Neutrino's own **MODE9** is currently a NOP
   placeholder; it is not RiptOPL's OPL-only Mode 9.
 
-  This mapping matches Neutrino's [published 1.9.0-beta3 compat.toml](https://github.com/ps2max32/neutrino/blob/v1.9.0-beta3/ee/loader/config/compat.toml) and [current upstream compat.toml](https://github.com/ps2max32/neutrino/blob/master/ee/loader/config/compat.toml).
+  This mapping matches Neutrino's [published v1.9.0-beta5 compat.toml](https://github.com/ps2max32/neutrino/blob/v1.9.0-beta5/ee/loader/config/compat.toml) and [current upstream compat.toml](https://github.com/ps2max32/neutrino/blob/master/ee/loader/config/compat.toml).
+
+  **Neutrino applies `-gc=` from [v1.9.0-beta5](https://github.com/ps2max32/neutrino/releases/tag/v1.9.0-beta5) on.**
+  From v1.8.0 to v1.9.0-beta4 its loader looked each mode up under a name with no end, did not find
+  it and ignored the option without a message ([Neutrino #281](https://github.com/ps2max32/neutrino/issues/281)).
+  With an older `neutrino/` folder, Modes 3, 7 and 10 do nothing on Neutrino; copy the folder from
+  a current standard kit. The RA kits' NULD v1.4 runtime is built on Neutrino 7be8de2 (v1.8.0) with
+  that lookup unchanged, so it ignores them too. Beta5 also stops the launch when a digit has no
+  `MODE<n>` entry in `compat.toml`. RiptOPL's own `-gc=` carries only 0, 3 and 7, and the shipped
+  `compat.toml` defines MODE0 to MODE9, so keep that file as shipped.
 
   **Seek timing is not a compatibility mode.** RiptOPL Mode 9 is an OPL-only per-game delay that
   uses the same measured seek model as Neutrino PR #262 (DVD 59 ms + 2.0 ms * cbrt(distance), CD
@@ -611,10 +622,17 @@ When a game's core is **Neutrino**:
   32-sector read-ahead); it only times seeks, not the transfer rate. The Tales of the Abyss
   default uses that OPL path. Upstream [Neutrino PR #262](https://github.com/ps2max32/neutrino/pull/262)
   instead adds a measured, global CDVDMAN drive-timing and read-ahead model; it does not add or use
-  `-gc=9`. It applies automatically in a Neutrino archive containing that change. Do not assume the
-  currently installed companion contains it until the selected upstream archive is verified.
+  `-gc=9`. It applies automatically in every Neutrino release from
+  [v1.9.0-beta4](https://github.com/ps2max32/neutrino/releases/tag/v1.9.0-beta4) on, so standard kits
+  built from beta4 or later have it. An older `neutrino/` folder does not, and neither does the RA
+  kits' NULD runtime, which is built on Neutrino 7be8de2, before the change.
   The standard rolling manifest records the exact archive filename and SHA-256, and Neutrino Watch
   compares both so a same-name archive replacement triggers a rebuild.
+  The archive is picked by `tools/neutrino_archive.py`, which accepts the names upstream has used
+  and near variants (`neutrino_v1.9.0.7z`, `neutrino-v1.9.0.zip`, `Neutrino_1.9.0.7z`, a tag
+  without the `v`, one top folder inside the archive). A newer upstream release it still cannot
+  use fails Neutrino Watch and names its files, so a format change is never a silent fall-back to
+  an older build; the rolling build keeps the last usable archive and shows a warning.
 
   **Mode 10 / `-gc=0` enables FAST_READ**. In Neutrino builds containing PR #262's drive-timing
   model, FAST_READ bypasses that model. Leave it off when testing timing-sensitive titles such as Tales

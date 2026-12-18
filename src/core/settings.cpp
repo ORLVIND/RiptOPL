@@ -71,6 +71,7 @@ constexpr Setting kSettings[] = {
     intSetting(CONFIG_OPL_RA_MODE, &gRAMode, RA_MODE_XERABORA),             // old configurations keep Xerabora
     intSetting(CONFIG_OPL_RA_EXPERIMENTAL_CARDS, &gRAExperimentalCards, 0), // explicit opt-in only
     intSetting(CONFIG_OPL_RA_NETPAD, &gRANetPad, 0),                        // experimental network gamepad, opt-in only
+    intSetting(CONFIG_OPL_RA_PCGAMES, &gRAPcGames, 0),                      // xeRAbora PC-launched games, opt-in only
     intSetting(CONFIG_OPL_RA_FLUSH, &gRAFlush, 0),                          // RA exact memory read, opt-in only
 #endif
     intSetting(CONFIG_OPL_ENABLE_COVERART, &gEnableArt, 1),
@@ -193,6 +194,7 @@ constexpr Setting kSettings[] = {
     intSetting(CONFIG_OPL_EXIT_MENU, &gExitMenu, EXIT_MENU_CONSOLE), // as before the setting existed
     intSetting(CONFIG_OPL_CLOCK_ZONE, &gClockZone, CLOCK_ZONE_CONSOLE), // the console's own zone, as before the setting existed
     intSetting(CONFIG_OPL_CLOCK_SUMMER, &gClockSummer, 0),
+    intSetting(CONFIG_OPL_CLOCK_SYNC, &gClockSync, 0),
     intSetting(CONFIG_OPL_SHOW_CLOCK, &gShowClock, 0),
     intSetting(CONFIG_OPL_CRT_FILTER, &gCrtFilter, 0),
     intSetting(CONFIG_OPL_SHOW_TEMPERATURE, &gShowTemperature, 0), // Off // Off: the menu as before

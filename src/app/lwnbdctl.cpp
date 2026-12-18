@@ -23,6 +23,7 @@
 #include "include/dialogs.h"
 #include "include/menusys.h"
 #include "include/system.h"
+#include "include/netsupport.h" // netAllowResumeOnce
 #include "include/debug.h"
 #ifdef __OPLDIAG
 #include "include/fntsys.h"
@@ -75,6 +76,19 @@
 // ----------------------------------------------------------
 
 
+static void restoreAudioAfterReset(void)
+{
+    if (gEnableSFX || gEnableBGM) {
+        audioInit();
+        if (gEnableSFX)
+            sfxInit(0);
+        else
+            audioSetVolume();
+        if (gEnableBGM)
+            bgmStart();
+    }
+}
+
 constexpr int LWNBD_ART_DRAIN_TICKS = 500;
 constexpr int LWNBD_IO_DRAIN_TICKS = 1000;
 
@@ -92,22 +106,18 @@ static void shutdownLwnbdNetwork(void)
 static int loadLwnbdSvr(int *teardownStarted)
 {
     int ret, padStatus, padTries;
-    int ethWasLoadedBeforePreflight;
     struct lwnbd_config
     {
         char defaultexport[32];
         uint8_t readonly;
     };
-    struct lwnbd_config config;
+    struct lwnbd_config config = {};
 
     *teardownStarted = 0;
 
     /* compat stuff for user not providing name export (useless when there was only one export) */
-    ret = strlen(gExportName);
-    if (ret == 0)
-        strcpy(config.defaultexport, "hdd0");
-    else
-        strcpy(config.defaultexport, gExportName);
+    snprintf(config.defaultexport, sizeof(config.defaultexport), "%s",
+             gExportName[0] != '\0' ? gExportName : "hdd0");
 
     config.readonly = !gEnableWrite;
 
@@ -139,13 +149,14 @@ static int loadLwnbdSvr(int *teardownStarted)
     }
 
     // Check link before dismantling the menu (#307), after all cancellable drains.
-    // Keep this DEV9 reference until server shutdown. Releasing the last reference
-    // powers off the adapter, but a second load would reuse the resident drivers.
-    ethWasLoadedBeforePreflight = ethGetModulesLoaded();
+    // Keep this DEV9 reference until server shutdown or menu exit: releasing the last
+    // reference powers DEV9 off without an IOP reset, leaving the resident drivers dead
+    // for any retry and breaking the SMAP interlock.
+    // A stack that stopped part-way on an earlier try (a module or RPC bind that failed) resumes here
+    // rather than failing every later start: nothing powers DEV9 off and resets the stack any more.
+    netAllowResumeOnce();
     ret = ethLoadInitModules();
     if (ret != 0) {
-        if (!ethWasLoadedBeforePreflight)
-            shutdownLwnbdNetwork();
         ioBlockOps(0);
         return ret;
     }
@@ -163,7 +174,9 @@ static int loadLwnbdSvr(int *teardownStarted)
 
     unloadPads();
 
-    ret = sysLoadModuleBuffer(&ps2atad_irx, size_ps2atad_irx, 0, NULL);
+    ret = sysLoadModuleBuffer(&bdm_irx, size_bdm_irx, 0, NULL);
+    if (ret >= 0)
+        ret = sysLoadModuleBuffer(&ps2atad_irx, size_ps2atad_irx, 0, NULL);
     if (ret >= 0)
         ret = sysLoadModuleBuffer(&lwnbdsvr_irx, size_lwnbdsvr_irx, sizeof(config), (char *)&config);
     if (ret >= 0)
@@ -180,7 +193,7 @@ static int loadLwnbdSvr(int *teardownStarted)
     while (!padStatus && padTries++ < 100) {
         padStatus = startPads();
         if (!padStatus)
-            delay(50);
+            DelayThread(50 * 1000); // 50 ms. delay(50) spun about 12.5 s a try.
     }
     if (!padStatus)
         LOG("loadLwnbdSvr: pads did not start after teardown (%d tries)\n", padTries);
@@ -201,6 +214,8 @@ static void unloadLwnbdSvr(void)
     unloadPads();
 
     reset();
+    artIndexInvalidate();
+    cacheInvalidateFailMemo();
 
     LOG_INIT();
     LOG_ENABLE();
@@ -216,7 +231,7 @@ static void unloadLwnbdSvr(void)
     while (!ret && tries++ < 100) {
         ret = startPads();
         if (!ret)
-            delay(50);
+            DelayThread(50 * 1000); // 50 ms, ~5 s in all. delay(50) spun about 12.5 s a try.
     }
     if (!ret)
         LOG("unloadLwnbdSvr: pads did not start after IOP reset (%d tries)\n", tries);
@@ -227,10 +242,7 @@ static void unloadLwnbdSvr(void)
     // init all supports again
     initAllSupport(1);
 
-    audioInit();
-    sfxInit(0);
-    if (gEnableBGM)
-        bgmStart();
+    restoreAudioAfterReset();
 }
 
 void handleLwnbdSrv()
@@ -297,6 +309,8 @@ int oplSwapNicForUpdate(int take, bool restoreSettingsOnly)
         shutdownLwnbdNetwork(); // the updater's stack, released before the reset (#307)
     unloadPads();
     reset();
+    artIndexInvalidate();
+    cacheInvalidateFailMemo();
     if (take) {
         nicSwapProtocol = gNetworkProtocol;
         nicSwapUdpbd = gEnableUDPBD;
@@ -311,10 +325,7 @@ int oplSwapNicForUpdate(int take, bool restoreSettingsOnly)
         DelayThread(50 * 1000);                               // 50 ms; delay() is a long busy loop
     ioBlockOps(0);
     initAllSupport(1);
-    audioInit();
-    sfxInit(0);
-    if (gEnableBGM)
-        bgmStart();
+    restoreAudioAfterReset();
     return 0;
 }
 #endif

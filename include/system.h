@@ -17,6 +17,9 @@ int sysIsPccfOwned(void);
 void sysReleasePccf(void);
 void sysShutdownDev9(void);
 void sysReset(int modload_mask);
+int sysLoadGenVmcModule(void);
+int sysLoadIsofsModule(void);
+int sysLoadAudioModules(void);
 // toMenuChoice 1: the main menu's Exit, which honours Settings > Exit To (gExitMenu). Restarts pass 0.
 void sysExecExit(int toMenuChoice);
 // Boot the physical PS2 disc in the drive; <0 (stays in OPL) on failure. `progress` is called once
@@ -140,14 +143,15 @@ int sysInitDECI2(void);
 #ifdef __cplusplus
 // Launch markers, shown only with Debug Colors on (GS background, 0xBBGGRR).
 enum {
-    LAUNCH_MARK_AUDIO_END = 0x800000,   // dark blue: audioEnd returned
-    LAUNCH_MARK_MENU_END = 0x008000,    // dark green: io/gui/menu/lang/font/theme teardown returned
-    LAUNCH_MARK_RENDER_END = 0x000080,  // dark red: rmEnd (gsKit HIRES deinit) returned
-    LAUNCH_MARK_DEINIT_END = 0x808000,  // teal: OPL teardown finished
-    LAUNCH_MARK_LOADER = 0x800080,      // purple: sysLaunchLoaderElf is placing ee_core's data
-    LAUNCH_MARK_EECORE_COPY = 0x008080, // olive: ee_core is being copied into place
-    LAUNCH_MARK_RPC_EXIT = 0x808080,    // grey: closing the IOP RPC links
-    LAUNCH_MARK_EXEC = 0xC0C0C0,        // light grey: ExecPS2 into ee_core is next
+    LAUNCH_MARK_AUDIO_END = 0x800000,    // dark blue: audioEnd returned
+    LAUNCH_MARK_MENU_END = 0x008000,     // dark green: io/gui/menu/lang/font/theme teardown returned
+    LAUNCH_MARK_RENDER_END = 0x000080,   // dark red: rmEnd (gsKit HIRES deinit) returned
+    LAUNCH_MARK_DEINIT_END = 0x808000,   // teal: OPL teardown finished
+    LAUNCH_MARK_LOADER = 0x800080,       // purple: sysLaunchLoaderElf entered (cleareffects next)
+    LAUNCH_MARK_CLEAREFFECTS = 0x0040C0, // orange: cleareffects returned, placing ee_core's data
+    LAUNCH_MARK_EECORE_COPY = 0x008080,  // olive: ee_core is being copied into place
+    LAUNCH_MARK_RPC_EXIT = 0x808080,     // grey: closing the IOP RPC links
+    LAUNCH_MARK_EXEC = 0xC0C0C0,         // light grey: ExecPS2 into ee_core is next
 };
 void sysLaunchMark(unsigned int bgr);
 void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdvdman_irx, void **cdvdman_irx, int size_mcemu_irx, void **mcemu_irx, int EnablePS2Logo, unsigned int compatflags, const char *discBootPath = nullptr);

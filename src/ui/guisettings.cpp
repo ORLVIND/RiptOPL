@@ -55,6 +55,7 @@
 #include "include/tar.h"        // tarInvalidate -- re-arm the .tar probe when the toggle flips
 #include "include/grid.h"       // GRID_LAYOUTS -- Grid Layout's presets
 #include "include/nettime.h"    // netTimeFetch -- Date and Time: Set from Internet
+#include "include/clocksync.h"  // clockSyncCancel -- Date and Time: a time set by hand
 #ifdef RIPTOPL_UPDATER
 #include "include/selfupdate.h" // selfUpdateTakeNic -- Set from Internet with UDPBD or UDPFS on
 #endif
@@ -208,7 +209,20 @@ int guiNetProtocolNeedsRestart(void)
         return 0;
     int resident = guiGetResidentNetProtocol();
 
-    if (resident == NET_PROTO_OFF)
+    // A healthy stack loaded for no protocol (Set at Startup, Set from Internet, Check for Updates)
+    // is taken over by any TCP/IP protocol. UDPBD and UDPFS need the adapter to themselves, and a
+    // partial load that failed before PS2IPS bound cannot be resumed by another active protocol.
+    if (resident == NET_PROTO_OFF) {
+        if (!ethGetModulesLoaded() || gNetworkProtocol == NET_PROTO_OFF)
+            return 0;
+        return !netGetStackReady() || netTimeNicBusy();
+    }
+
+    // Connectivity Off starts no games list and hides the Network tab without a restart, so a
+    // menu TCP/IP stack that is already up (from RetroAchievements, NBD, or a previous SMB/HTTP/NFS
+    // session) needs no restart when saving Off. UDPBD and UDPFS keep the adapter until a restart
+    // (ethGetModulesLoaded() is 0 for them), so turning either Off still prompts.
+    if (gNetworkProtocol == NET_PROTO_OFF && ethGetModulesLoaded())
         return 0;
 
     // smbman and smb2man both register the "smb" device and neither unloads, so a change of SMB
@@ -2115,6 +2129,11 @@ static void guiSetAudioSettingsState(void)
     diaGetInt(diaAudioConfig, CFG_BOOT_SND_VOLUME, &gBootSndVolume);
     diaGetInt(diaAudioConfig, CFG_BGM_VOLUME, &gBGMVolume);
     diaGetString(diaAudioConfig, CFG_DEFAULT_BGM_PATH, gDefaultBGMPath, sizeof(gDefaultBGMPath));
+    if (gEnableSFX || gEnableBootSND || gEnableBGM) {
+        audioInit();
+        if (gEnableSFX && !sfxIsLoaded())
+            sfxInit(0);
+    }
     bgmInvalidateDefault();
     audioSetVolume();
 
@@ -2167,6 +2186,7 @@ static int guiShowRAConfig(void)
     diaSetInt(diaRAConfig, NETCFG_RA_EXPERIMENTAL_CARDS, gRAExperimentalCards);
     diaSetEnabled(diaRAConfig, NETCFG_RA_EXPERIMENTAL_CARDS, gRATelemetry);
     diaSetInt(diaRAConfig, NETCFG_RA_NETPAD, gRANetPad);
+    diaSetInt(diaRAConfig, NETCFG_RA_PCGAMES, gRAPcGames);
     diaSetInt(diaRAConfig, NETCFG_RA_FLUSH, gRAFlush);
 
     gSettingsShell.beginDialog(diaRAConfig);
@@ -2174,6 +2194,9 @@ static int guiShowRAConfig(void)
     if (result != UIID_BTN_CANCEL && result != -1 && !gSettingsShell.leftUntouched(diaRAConfig, result, NULL, NULL)) {
         int raBadgeState = gRATelemetry << 2 | gRABadges << 1 | gRABadgeSuffix;
         int raMode = gRAMode;
+        const int oldPcGames = gRAPcGames;
+        int oldCompanion[4];
+        memcpy(oldCompanion, gRAHostIp, sizeof(oldCompanion));
         diaGetInt(diaRAConfig, NETCFG_RA_MODE, &gRAMode);
         if (gRAMode != raMode)
             menuReinitMainMenu(); // the browser's entry is named after the mode
@@ -2184,6 +2207,7 @@ static int guiShowRAConfig(void)
         diaGetInt(diaRAConfig, NETCFG_RA_BADGE_SUFFIX, &gRABadgeSuffix);
         diaGetInt(diaRAConfig, NETCFG_RA_EXPERIMENTAL_CARDS, &gRAExperimentalCards);
         diaGetInt(diaRAConfig, NETCFG_RA_NETPAD, &gRANetPad);
+        diaGetInt(diaRAConfig, NETCFG_RA_PCGAMES, &gRAPcGames);
         diaGetInt(diaRAConfig, NETCFG_RA_FLUSH, &gRAFlush);
         gRABadgeSuffix = (gRABadgeSuffix == 1);
         // Badges are resolved on the I/O thread when rows are built: rebuild every list (HTTP and
@@ -2192,8 +2216,12 @@ static int guiShowRAConfig(void)
             guiRefreshCfgTitles();
         // A changed client or address invalidates the peer a previous menu query verified.
         raNetForgetPeer();
-        // The menu's network gamepad listener follows the switch at once.
-        if (gRANetPad)
+        // Nor may a game the PC asked for before the change start after it, even if the change is undone.
+        if (oldPcGames != gRAPcGames || memcmp(oldCompanion, gRAHostIp, sizeof(oldCompanion)) != 0)
+            raPcLaunchSettingsChanged();
+        raPcLaunchRecheck();
+        // The menu listener follows either switch (network gamepad or PC games) at once.
+        if (gRANetPad || gRAPcGames)
             raNetPadMenuStart();
         else
             raNetPadMenuStop();
@@ -2562,6 +2590,16 @@ static int guiClockWrite(const int t[5], int second)
     return 0;
 }
 
+// UTC to the clock's Japan time. The time zone plays no part in what is written.
+int guiClockWriteUtc(const int utc[6])
+{
+    int t[5];
+
+    for (int i = 0; i < 5; i++)
+        t[i] = utc[i];
+    return guiClockShift(t, 540) && guiClockWrite(t, utc[5] > 59 ? 59 : utc[5]);
+}
+
 // The dialog's rows show local time under the zone picked in it. A change of zone moves the shown time,
 // not the clock: guiClockShown is what the rows held when nothing had been typed.
 static int guiClockOff, guiClockShown[5];
@@ -2621,19 +2659,23 @@ static int guiClockZoneUpdater(int modified)
     return 0;
 }
 
-// Keeps the dialog's Time Zone and Summer Time. Cancel never reaches this.
+// Keeps the dialog's Time Zone, Summer Time and Set at Startup. Cancel never reaches this.
 static void guiClockZoneKeep(void)
 {
     int index = 0, summer = 0, zone;
+    int sync = gClockSync; // stays as it is in a RiptOPLite without the network, which has no such row
 
     diaGetInt(diaDateTimeConfig, DATETIME_ZONE, &index);
     diaGetInt(diaDateTimeConfig, DATETIME_SUMMER, &summer);
+    diaGetInt(diaDateTimeConfig, DATETIME_AUTO, &sync);
     zone = index >= 1 && index <= GUI_CLOCK_ZONES ? guiClockZones[index - 1] : CLOCK_ZONE_CONSOLE;
     summer = summer != 0;
-    if (zone == gClockZone && summer == gClockSummer)
+    sync = sync != 0;
+    if (zone == gClockZone && summer == gClockSummer && sync == gClockSync)
         return;
     gClockZone = zone;
     gClockSummer = summer;
+    gClockSync = sync;
     host::app().saveConfig(CONFIG_OPL, 1);
 }
 
@@ -2659,6 +2701,7 @@ int guiShowDateTime(void)
     diaSetEnum(diaDateTimeConfig, DATETIME_ZONE, zoneVals);
     diaSetInt(diaDateTimeConfig, DATETIME_ZONE, index);
     diaSetInt(diaDateTimeConfig, DATETIME_SUMMER, gClockSummer != 0);
+    diaSetInt(diaDateTimeConfig, DATETIME_AUTO, gClockSync != 0);
     diaSetVisible(diaDateTimeConfig, DATETIME_SUMMER_LBL, index != 0);
     diaSetVisible(diaDateTimeConfig, DATETIME_SUMMER, index != 0);
     guiClockOff = guiClockLocalOffset();
@@ -2700,10 +2743,7 @@ int guiShowDateTime(void)
                 guiMsgBox(_l(guiClockSyncResult == NETTIME_ERR_NETBUSY ? _STR_UPDATE_ERR_NETBUSY : guiClockSyncResult == NETTIME_ERR_NETWORK ? _STR_UPDATE_ERR_NETWORK : guiClockSyncResult == NETTIME_ERR_DNS ? _STR_DATE_TIME_SYNC_DNS : _STR_DATE_TIME_SYNC_ERROR), 0, NULL);
                 continue;
             }
-            // UTC to the clock's Japan time. The time zone plays no part in what is written.
-            for (i = 0; i < 5; i++)
-                t[i] = guiClockSyncTime[i];
-            ok = guiClockShift(t, 540) && guiClockWrite(t, guiClockSyncTime[5] > 59 ? 59 : guiClockSyncTime[5]);
+            ok = guiClockWriteUtc(guiClockSyncTime);
             // the clock is written first: giving the adapter back takes IOP resets
 #ifdef RIPTOPL_UPDATER
             if (swapped)
@@ -2712,7 +2752,9 @@ int guiShowDateTime(void)
             guiMsgBox(_l(ok ? _STR_DATE_TIME_SYNCED : _STR_DATE_TIME_ERROR), 0, NULL);
             if (ok) {
                 guiClockZoneKeep();
-                if (guiClockShift(t, guiClockOff)) {
+                for (i = 0; i < 5; i++)
+                    t[i] = guiClockSyncTime[i];
+                if (guiClockShift(t, 540) && guiClockShift(t, guiClockOff)) {
                     for (i = 0; i < 5; i++) {
                         diaSetInt(diaDateTimeConfig, ids[i], t[i]);
                         guiClockShown[i] = t[i];
@@ -2730,6 +2772,8 @@ int guiShowDateTime(void)
             return 1;
         }
         ok = t[2] <= guiClockDaysIn(t[0], t[1]) && guiClockShift(t, -guiClockOff);
+        if (ok)
+            clockSyncCancel(); // an update still waiting for the network must not replace the time set here
         if (ok && guiClockWrite(t, 0)) {
             guiClockZoneKeep();
             return 1;
@@ -3156,9 +3200,14 @@ static int guiSettingsShowInterface(void)
         }
         if (appsViewChanged || (cfgTitlesChanged && previousSort != gAutosort))
             guiRefreshAppsView();
-        sfxInit(0);
-        if (gEnableBGM && !isBgmPlaying())
+        if (gEnableSFX) {
+            audioInit();
+            sfxInit(0);
+        }
+        if (gEnableBGM && !isBgmPlaying()) {
+            audioInit();
             bgmStart();
+        }
 
         if (previousVMode != gVMode && guiConfirmVideoMode() == 0) {
             gVMode = previousVMode;
@@ -3384,9 +3433,16 @@ static int guiSettingsShowTheme(void)
                 gPs1ArtNaming = previousPs1ArtNaming;
             }
         }
-        sfxInit(0);
-        if (gEnableBGM && !isBgmPlaying())
+        if (gEnableSFX) {
+            audioInit();
+            sfxInit(0);
+        } else if (previousTheme != themeID) {
+            sfxResetState();
+        }
+        if (gEnableBGM && !isBgmPlaying()) {
+            audioInit();
             bgmStart();
+        }
     }
 
     guiFreeNameList(themeNamesSnap);

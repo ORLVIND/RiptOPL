@@ -30,6 +30,9 @@
 #include "include/bdmsupport.h"  // bdmIsUDPBDLoaded() for the UDPFS<->UDPBD NIC interlock
 #include "include/mmcesupport.h" // mmceSendGameID() cross-device game-id (#261), mmceMcemuSlots
 #include "include/nativevmc.h"   // nativeVmcSlotWord: mmce_mcemu VMC slots
+#ifdef RETROACHIEVEMENTS
+#include "include/rapatch.h"
+#endif
 #include "modules/iopcore/common/cdvd_config.h"
 
 #include "include/ps2sdkapi_compat.h"
@@ -70,6 +73,8 @@ static int udpfsArtCaseChecked = 0;
 // The scan runs on the IO thread, but guiWarning draws, so the scan only queues the text and the GUI
 // thread shows it (udpfsShowPendingNotice, from the menu frame hook). Once per boot.
 #define UDPFS_DEVCTL_IP_CONFLICT 0x55460001
+// The address of the server the driver is connected to (same rule).
+#define UDPFS_DEVCTL_SERVER_IP 0x55460002
 static int udpfsIpConflictWarned = 0;
 static volatile int udpfsIpConflictNotice = 0;
 static char udpfsIpConflictText[320];
@@ -209,6 +214,16 @@ static void udpfsCheckIpConflict(void)
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     LOG("UDPFSSUPPORT: IP conflict -- %s\n", udpfsIpConflictText);
     udpfsIpConflictNotice = 1;
+}
+
+// 0.0.0.0 when the driver is not loaded or not connected.
+static void udpfsConnectedServer(int ip[4])
+{
+    static unsigned char address[64] __attribute__((aligned(64)));
+    int known = udpfsIomanModLoaded && fileXioDevctl("udpfs:", UDPFS_DEVCTL_SERVER_IP, NULL, 0, address, 4) == 1;
+
+    for (int i = 0; i < 4; i++)
+        ip[i] = known ? address[i] : 0;
 }
 
 void udpfsShowPendingNotice(void)
@@ -597,7 +612,8 @@ static void udpfsDiscoverArtFolder(const UdpfsAssetNames *names)
     udpfsArtCaseChecked = 1;
     udpfsArtCaseIndex = chosen;
     cacheInvalidateFailMemo();
-    artIndexInvalidate();
+    // No art index to drop: UDPFS folders are never listed (artindex.cpp notIndexed), and dropping every
+    // other device's listing here only made the next HDD or USB cover sweep its ART folder again.
     udpfsSetWaitingForServer(udpfsWaitingForServer);
 }
 
@@ -889,6 +905,11 @@ void UdpfsSource::launchVcd(item_list_t *itemList, const char *vcdName, config_s
         host::ui().msgBox(_l(_STR_POPS_UDPFS_DRIVER_NOT_READY), 0, NULL);
         return;
     }
+    // The driver starts on its own after POPSTARTER resets the IOP, from the card's files alone.
+    int server[4];
+    udpfsConnectedServer(server);
+    if (!vcdConfirmPopsUdpfsNet(ps2_ip, ps2_netmask, ps2_gateway, server))
+        return;
     // POPS UDPFS has no RA integration yet: a module a tracked launch left in the server's POPS/
     // would report telemetry for a game it does not see.
     if (!vcdConfirmCleanLaunch(udpfsPrefix))
@@ -1041,7 +1062,14 @@ static void udpfsLaunchOplCore(item_list_t *itemList, base_game_info_t *game, co
     settings->common.layer1_start = layer1_start;
     settings->common.zso_cache = bdmCacheSize; // the UDPFS IMG native leg's cache (bdmlaunch.cpp)
 
-    // No RetroAchievements here: udpfs_fhi owns the adapter in game (sysModeHasNoRATelemetry).
+#ifdef RETROACHIEVEMENTS
+    // UDPFS Files shares the NIC through udpfs_ministack, so raudp_ms can stream RA telemetry in game.
+    RaPatchLaunch patch(udpfsPrefix, game->startup, configSet,
+                        (game->format == GAME_FORMAT_ISO || game->format == GAME_FORMAT_OLD_ISO) ? partname : NULL);
+    if (!sbGameRAOff(configSet))
+        sbLoadWatchList(udpfsPrefix, game->startup);
+    sbSettleNetPad(configSet, &settings->common, 1);
+#endif
     if ((result = sbLoadCheats(udpfsPrefix, game->startup, configSet)) < 0) {
         // The helper does the sbUnprepare itself (include/supportbase.h).
         if (!sbCheatsMissingContinue(&settings->common, result))
@@ -1067,6 +1095,7 @@ static void udpfsLaunchOplCore(item_list_t *itemList, base_game_info_t *game, co
         return;
     }
     settings->iso_handle = iso_handle;
+    settings->server_ip = 0; // any server, and not the PC of an earlier launch that did not boot
 
     // Each VMC is opened read-write (iomanX FIO_O_RDWR) and kept open the same way, so mmce_mcemu can
     // write saves to it in game. udpfsd refuses a write open on a read-only share or a file already
@@ -1104,6 +1133,7 @@ static void udpfsLaunchOplCore(item_list_t *itemList, base_game_info_t *game, co
     }
 
     // MMCE cross-device game-id (#261), before deinit frees `game`; slots with a VMC keep their card.
+    sysAddHistoryRecord(filename);
     mmceSendGameID(game->startup, NULL, vmcMask);
 
     // UdpfsSource::cleanUp leaves the udpfs_ioman chain (and with it the open ISO) alone.

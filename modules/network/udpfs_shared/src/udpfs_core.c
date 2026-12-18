@@ -19,6 +19,16 @@
 /* State */
 static udprdma_socket_t *g_socket = NULL;
 
+#ifdef FEATURE_UDPFS_FHI
+/* The server the game's handle belongs to: on any other one the same number is another file, or none. */
+static uint32_t g_only_server = 0;
+
+void udpfs_core_set_server(uint32_t ip)
+{
+    g_only_server = ip;
+}
+#endif
+
 /* Shared buffer for write completion replies (BD and FHI) */
 static uint8_t g_write_rx_buf[sizeof(udpfs_msg_write_done_t)] __attribute__((aligned(4)));
 
@@ -26,6 +36,10 @@ static uint8_t g_write_rx_buf[sizeof(udpfs_msg_write_done_t)] __attribute__((ali
  * IOMAN-specific buffers and helpers
  */
 #ifdef FEATURE_UDPFS_IOMAN
+
+/* The server that answered the last discovery. The socket's own peer address is no substitute:
+ * a DISCOVERY broadcast by another PS2 overwrites it. */
+static uint32_t g_server_ip = 0;
 
 /* Buffers for send/recv - must be 4-byte aligned
  * TX: max OPEN_REQ(8) + path(256) + padding = 264 bytes
@@ -258,6 +272,10 @@ int udpfs_core_init(void)
         }
     }
 
+#ifdef FEATURE_UDPFS_FHI
+    udprdma_set_server(g_socket, g_only_server);
+#endif
+
     /* Discover server */
     M_DEBUG("UDPFS: discovering server...\n");
     ret = udprdma_discover(g_socket, 5000);
@@ -272,6 +290,10 @@ int udpfs_core_init(void)
             (udprdma_get_peer_ip(g_socket) >> 16) & 0xFF,
             (udprdma_get_peer_ip(g_socket) >> 8) & 0xFF,
             (udprdma_get_peer_ip(g_socket) >> 0) & 0xFF);
+
+#ifdef FEATURE_UDPFS_IOMAN
+    g_server_ip = udprdma_get_peer_ip(g_socket);
+#endif
 
     M_DEBUG("UDPFS: ready\n");
     return 0;
@@ -301,6 +323,11 @@ int udpfs_core_is_connected(void)
  * File system operations (IOMAN only)
  */
 #ifdef FEATURE_UDPFS_IOMAN
+
+uint32_t udpfs_core_server_ip(void)
+{
+    return udpfs_core_is_connected() ? g_server_ip : 0;
+}
 
 /*
  * Open file or directory

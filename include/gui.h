@@ -44,6 +44,7 @@ struct gui_update_t
             int isFolder;   // folder-browse row marker (checklist item 34)
             int lastPlayed; // recents rank for Sort Games: Last played, resolved on the I/O thread
             int favourited; // All Games row that is also a favourite (its star)
+            int hideState;  // the game menu's Hide Game entry, resolved on the I/O thread, see submenu_item_t
 #ifdef RETROACHIEVEMENTS
             int raBadged; // RA watch list present -- resolved on the I/O thread, see submenu_item_t
             char *raText; // owned badge snapshot until transferred to the row
@@ -168,6 +169,8 @@ int guiNeutrinoArgsAta1Handler(char *text, int maxLen);
 int guiNeutrinoArgsExtraHandler(char *text, int maxLen);
 int guiShowNetConfig(void);
 int guiShowDateTime(void); // 1 when the console clock was set
+// Sets the console clock to the UTC time {year, month, day, hour, minute, second}. 1 when it took it.
+int guiClockWriteUtc(const int utc[6]);
 // Local {year, month, day, hour, minute, second} from the console clock and the Date and Time zone. 0 when unreadable.
 int guiClockLocalNow(int t[6]);
 // The console's temperature in tenths of a degree Celsius, from the CD/DVD controller's sensor. 0 when unreadable.

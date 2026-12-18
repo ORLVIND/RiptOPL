@@ -255,6 +255,7 @@ extern int gExitMenu;
 #define CLOCK_ZONE_CONSOLE 0x7FFF
 extern int gClockZone;
 extern int gClockSummer;
+extern int gClockSync;       // Date and Time > Set at Startup: set the clock from the Internet once per start; default off
 extern int gCrtFilter;       // Interface > CRT Filter: scanlines over the menu only (never games); default off
 #define SHOW_CLOCK_SECONDS 2 // gShowClock: 0 off, 1 on, 2 on with seconds
 extern int gShowTemperature; // Interface > Console Temperature: TemperatureText and the Start menu; default off
@@ -442,6 +443,9 @@ extern int gRAExperimentalCards;
 // xeRAbora 2.3.0 network gamepad: the PC client's PAD tab presses buttons in the menu and, in
 // tracked games after the 30 s hold-off, on port 1. Experimental, default Off.
 extern int gRANetPad;
+// xeRAbora 2.6.0 PC games: the menu listener accepts RAL1 launch requests from xeRAbora on the PC
+// and boots them over UDPFS. Default Off.
+extern int gRAPcGames;
 // RA exact memory read (xeRAbora 2.5.0's ra_flush): ee_core writes the data cache back before every snapshot,
 // so a value the game just wrote is read at once. Can cost speed. Default Off.
 extern int gRAFlush;

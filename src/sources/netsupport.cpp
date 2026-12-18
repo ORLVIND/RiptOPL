@@ -146,6 +146,26 @@ int NetSupport::applyNetConfig(int waitSeconds)
     return ret;
 }
 
+int NetSupport::pollConfig(bool lease)
+{
+    const int sema = initSemaId_;
+    if (sema < 0 || PollSema(sema) != sema)
+        return 0; // not loaded, or another caller is bringing the network up
+    int ret = 0;
+    if (lease && residentProtocol_ != NET_PROTO_OFF)
+        ret = -1; // a share or server is reached through the saved address
+    else if (linkUp() && applyNetifConfig() == 0 && linkUp() && applyIpConfig(lease || ps2_ip_use_dhcp) >= 0 &&
+             dhcpStatus() != 0 && readNetConfig() >= 0)
+        ret = !ip4_addr_isany_val(lastIP_);
+    SignalSema(sema);
+    return ret;
+}
+
+int netPollConfig(int lease)
+{
+    return gNetSupport.pollConfig(lease != 0);
+}
+
 int netApplyConfig(int waitSeconds)
 {
     return gNetSupport.applyNetConfig(waitSeconds);
@@ -157,6 +177,11 @@ int netGetModulesLoaded(void)
 }
 
 int netGetTcpipReady(void)
+{
+    return gNetSupport.tcpipReady() && gNetSupport.residentProtocol() != NET_PROTO_OFF;
+}
+
+int netGetStackReady(void)
 {
     return gNetSupport.tcpipReady();
 }
@@ -172,9 +197,71 @@ int netGetLinkUp(void)
 }
 
 // Caller must hold the init lock.
+// The NIC stack in load order. Each step that succeeds is remembered for this session, so a resumed start
+// (netAllowResumeOnce) carries on from the step that failed instead of loading a module twice.
+bool NetSupport::startStack()
+{
+    LOG("[NETMAN]:\n");
+    if (!netmanIrx_) {
+        if (sysLoadModuleBuffer(&netman_irx, size_netman_irx, 0, NULL) < 0)
+            return false;
+        netmanIrx_ = true;
+    }
+    if (!netmanReady_) {
+        if (NetManInit() != 0)
+            return false;
+        netmanReady_ = true;
+    }
+    LOG("[SMSUTILS]:\n");
+    if (!smsutilsIrx_) {
+        if (sysLoadModuleBuffer(&smsutils_irx, size_smsutils_irx, 0, NULL) < 0)
+            return false;
+        smsutilsIrx_ = true;
+    }
+    LOG("[SMAP]:\n");
+    if (!smapIrx_) {
+        if (sysLoadModuleBuffer(&smap_irx, size_smap_irx, 0, NULL) < 0)
+            return false;
+        smapIrx_ = true;
+        // Before the network stack is loaded, attempt to set the link settings in order to avoid needing double-initialization of the IF.
+        // But do not fail here because there is currently no way to re-start initialization.
+        applyNetifConfig();
+    }
+    LOG("[PS2IP]:\n");
+    if (!ps2ipIrx_) {
+        if (sysLoadModuleBuffer(&ps2ip_irx, size_ps2ip_irx, 0, NULL) < 0)
+            return false;
+        ps2ipIrx_ = true;
+    }
+    LOG("[PS2IPS]:\n");
+    if (!ps2ipsIrx_) {
+        const int socketResult = sysLoadModuleBuffer(&ps2ips_irx, size_ps2ips_irx, 0, NULL);
+        if (socketResult < 0) {
+            LOG("NETSUPPORT: PS2IPS load failed (%d)\n", socketResult);
+            return false;
+        }
+        ps2ipsIrx_ = true;
+    }
+    if (ps2ip_init() != 0) {
+        LOG("NETSUPPORT: PS2IPS bind failed\n");
+        return false;
+    }
+    tcpipReady_ = true;
+    LOG("[HTTPCLIENT]:\n");
+    if (!httpIrx_ && sysLoadModuleBuffer(&httpclient_irx, size_httpclient_irx, 0, NULL) >= 0) {
+        httpIrx_ = true;
+        if (HttpInit() < 0)
+            LOG("NETSUPPORT: httpclient RPC bind failed; compat update unavailable\n");
+    }
+    LOG("NETSUPPORT Modules loaded\n");
+    return true;
+}
+
 int NetSupport::loadModules(int protocol)
 {
     LOG("NETSUPPORT LoadModules\n");
+    const bool resume = resumeOnce_;
+    resumeOnce_ = false;
 
     // UDPBD owns the single SMAP NIC ("SMAP_driver" modname); refuse to bring up the menu TCP/IP
     // stack on top of it. The Device-hub UI already interlocks the two; this is the runtime backstop.
@@ -200,42 +287,19 @@ int NetSupport::loadModules(int protocol)
         }
         modulesLoaded_ = 1;
         residentProtocol_ = protocol;
-
-        LOG("[NETMAN]:\n");
-        if (sysLoadModuleBuffer(&netman_irx, size_netman_irx, 0, NULL) >= 0 && NetManInit() == 0) {
-            netmanReady_ = true;
-            LOG("[SMSUTILS]:\n");
-            const int utilsResult = sysLoadModuleBuffer(&smsutils_irx, size_smsutils_irx, 0, NULL);
-            LOG("[SMAP]:\n");
-            if (utilsResult >= 0 && sysLoadModuleBuffer(&smap_irx, size_smap_irx, 0, NULL) >= 0) {
-                // Before the network stack is loaded, attempt to set the link settings in order to avoid needing double-initialization of the IF.
-                // But do not fail here because there is currently no way to re-start initialization.
-                applyNetifConfig();
-                LOG("[PS2IP]:\n");
-                if (sysLoadModuleBuffer(&ps2ip_irx, size_ps2ip_irx, 0, NULL) >= 0) {
-                    LOG("[PS2IPS]:\n");
-                    const int socketResult = sysLoadModuleBuffer(&ps2ips_irx, size_ps2ips_irx, 0, NULL);
-                    if (socketResult < 0 || ps2ip_init() != 0) {
-                        LOG("NETSUPPORT: PS2IPS load/bind failed (%d)\n", socketResult);
-                        gNetworkStartup = ERROR_ETH_MODULE_NETIF_FAILURE;
-                        return -1;
-                    }
-                    tcpipReady_ = true;
-                    LOG("[HTTPCLIENT]:\n");
-                    if (sysLoadModuleBuffer(&httpclient_irx, size_httpclient_irx, 0, NULL) >= 0) {
-                        if (HttpInit() < 0)
-                            LOG("NETSUPPORT: httpclient RPC bind failed; compat update unavailable\n");
-                    }
-                    LOG("NETSUPPORT Modules loaded\n");
-                    if (protocol == NET_PROTO_HTTP && !HttpIsInitialized()) {
-                        gNetworkStartup = ERROR_ETH_MODULE_NETIF_FAILURE;
-                        return -1;
-                    }
-                    return 0;
-                }
-            }
+        if (!startStack()) {
+            gNetworkStartup = ERROR_ETH_MODULE_NETIF_FAILURE;
+            return -1;
         }
+        if (protocol == NET_PROTO_HTTP && !HttpIsInitialized()) {
+            gNetworkStartup = ERROR_ETH_MODULE_NETIF_FAILURE;
+            return -1;
+        }
+        return 0;
+    }
 
+    // A stack that stopped part-way this session: resumed only when the caller asked (netAllowResumeOnce).
+    if (resume && !tcpipReady_ && !startStack()) {
         gNetworkStartup = ERROR_ETH_MODULE_NETIF_FAILURE;
         return -1;
     }
@@ -247,6 +311,8 @@ int NetSupport::loadModules(int protocol)
         gNetworkStartup = ERROR_ETH_MODULE_NETIF_FAILURE;
         return -1;
     }
+    if (residentProtocol_ == NET_PROTO_OFF)
+        residentProtocol_ = protocol; // it was up for no protocol (clocksync / net tools): this protocol takes it over
     return 0;
 }
 
@@ -295,6 +361,7 @@ void NetSupport::deinitModules(void (*protocolTeardown)(void))
         if (netmanReady_)
             NetManDeinit();
         netmanReady_ = false;
+        netmanIrx_ = smsutilsIrx_ = smapIrx_ = ps2ipIrx_ = ps2ipsIrx_ = httpIrx_ = false;
         modulesLoaded_ = 0;
         residentProtocol_ = NET_PROTO_OFF;
         // The protocol's own state is cleared HERE, immediately after netModulesLoaded and before
@@ -339,6 +406,11 @@ int NetSupport::loadInitModules(int protocol, int waitSeconds)
     SignalSema(initSemaId_);
 
     return ret;
+}
+
+void netAllowResumeOnce(void)
+{
+    gNetSupport.allowResumeOnce();
 }
 
 int netLoadInitModules(int protocol, int waitSeconds)
@@ -393,6 +465,18 @@ int NetSupport::readNetConfig(void)
 int NetSupport::getConfig(u8 *ip_address, u8 *netmask, u8 *gateway)
 {
     int result;
+
+    // A UDP chain owns the adapter now: the console has the static address the chain was loaded with, not
+    // what lwIP last had (a DHCP lease from before Check for Updates or the NBD server). It is still a
+    // failure, as every caller but the game launch asks whether lwIP can be used.
+    if (!tcpipReady_ && (bdmIsUDPBDLoaded() || udpfsGetModulesLoaded())) {
+        for (int i = 0; i < 4; i++) {
+            ip_address[i] = (u8)ps2_ip[i];
+            netmask[i] = (u8)ps2_netmask[i];
+            gateway[i] = (u8)ps2_gateway[i];
+        }
+        return -1;
+    }
 
     // Read a cached copy of the settings, if this is read after deinitialization.
     result = tcpipReady_ ? readNetConfig() : -1;
@@ -449,7 +533,7 @@ int NetSupport::applyNetifConfig(void)
     return result;
 }
 
-int NetSupport::applyIpConfig(void)
+int NetSupport::applyIpConfig(int useDhcp)
 {
     t_ip_info ip_info;
     struct ip4_addr ipaddr, netmask, gw, dns;
@@ -466,12 +550,12 @@ int NetSupport::applyIpConfig(void)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
         // Check if it's the same. Otherwise, apply the new configuration.
-        if ((ps2_ip_use_dhcp != ip_info.dhcp_enabled) || (!ps2_ip_use_dhcp &&
-                                                          (!ip_addr_cmp(&ipaddr, (struct ip4_addr *)&ip_info.ipaddr) ||
-                                                           !ip_addr_cmp(&netmask, (struct ip4_addr *)&ip_info.netmask) ||
-                                                           !ip_addr_cmp(&gw, (struct ip4_addr *)&ip_info.gw) ||
-                                                           !ip_addr_cmp(&dns, dns_curr)))) {
-            if (ps2_ip_use_dhcp) {
+        if ((useDhcp != ip_info.dhcp_enabled) || (!useDhcp &&
+                                                  (!ip_addr_cmp(&ipaddr, (struct ip4_addr *)&ip_info.ipaddr) ||
+                                                   !ip_addr_cmp(&netmask, (struct ip4_addr *)&ip_info.netmask) ||
+                                                   !ip_addr_cmp(&gw, (struct ip4_addr *)&ip_info.gw) ||
+                                                   !ip_addr_cmp(&dns, dns_curr)))) {
+            if (useDhcp) {
                 ip4_addr_set_zero((struct ip4_addr *)&ip_info.ipaddr);
                 ip4_addr_set_zero((struct ip4_addr *)&ip_info.netmask);
                 ip4_addr_set_zero((struct ip4_addr *)&ip_info.gw);
@@ -487,7 +571,7 @@ int NetSupport::applyIpConfig(void)
             }
 
             result = ps2ip_setconfig(&ip_info);
-            if (!ps2_ip_use_dhcp)
+            if (!useDhcp)
                 dns_setserver(0, &dns);
         } else
             result = 0;

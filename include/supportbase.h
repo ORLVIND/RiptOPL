@@ -112,6 +112,10 @@ void sbMakeDirTree(const char *path);
 unsigned int sbStandardFolderBit(const char *name);
 void sbCreateFolders(const char *path, int createDiscImgFolders);
 void sbCreateFoldersKnownRoot(const char *path, int createDiscImgFolders, unsigned int existing);
+// Creates cfgDir (a folder path ending in '/') once: the folder made last is kept in made, and a call for the same
+// folder asks the device nothing, also when the folder was there already. A memory card home has no CFG folder,
+// and saving settings does not create one.
+void sbMakeCfgDirOnce(const char *cfgDir, char *made, int madeSize);
 
 // ISO9660 filesystem management functions.
 u32 sbGetISO9660MaxLBA(const char *path);
@@ -190,6 +194,10 @@ int sbReadWatchList(const char *path, const char *file);
 // Per-game RetroAchievements off ($RADisable): 1 when this game launches without RA. It then also drops any watch
 // list, hunt list and Neutrino hand-over an earlier check or launch left loaded, so nothing RA travels with it.
 int sbGameRAOff(config_set_t *configSet);
+// The network gamepad sbPrepare chose for this OPL-core launch, off again when the mode cannot carry RA
+// transport, the game has RetroAchievements off, or no network is usable: raudp would not stay loaded.
+// Call after sbLoadWatchList, which gets the longer wait.
+void sbSettleNetPad(config_set_t *configSet, struct cdvdman_settings_common *settings, int modeSupportsRa);
 // What the last of those read from <path>RA/<file>.ach, for the in-game menu: the locked achievements packed in its
 // lines (rahunt.h), *count of them in *bytes, of *total with *unlocked unlocked; NULL when there was no list, or it
 // was for another file than this one.
@@ -218,6 +226,6 @@ void sbTestPCLinkDeferred(void);
 // Neutrino has no pad emulation: tell the user when this game has it on (no-op without PADEMU).
 void sysNeutrinoWarnPadEmu(config_set_t *configSet);
 // The OSD history record for a Neutrino launch, written before the handoff (see the definition).
-void sbNeutrinoAddHistory(const char *startup, const char *neutrinoPath, const char *extraArgs);
+bool sbNeutrinoAddHistory(const char *startup, const char *neutrinoPath, const char *extraArgs);
 
 #endif

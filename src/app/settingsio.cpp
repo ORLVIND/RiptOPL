@@ -1677,6 +1677,8 @@ void configReadRA(config_set_t *configOPL)
     gRAExperimentalCards = (gRAExperimentalCards == 1); // anything but an explicit 1 is Off
     configGetInt(configOPL, CONFIG_OPL_RA_NETPAD, &gRANetPad);
     gRANetPad = (gRANetPad == 1); // anything but an explicit 1 is Off
+    configGetInt(configOPL, CONFIG_OPL_RA_PCGAMES, &gRAPcGames);
+    gRAPcGames = (gRAPcGames == 1); // anything but an explicit 1 is Off
     configGetInt(configOPL, CONFIG_OPL_RA_FLUSH, &gRAFlush);
     gRAFlush = (gRAFlush == 1); // anything but an explicit 1 is Off
     int a, b, c, d;
@@ -2660,13 +2662,26 @@ void applyConfig(int themeID, int langID, int skipDeviceRefresh)
         guiReloadScreenExtents();
     }
 
-    // theme must be set after color, and lng after theme
-    changed = thmSetGuiValue(themeID, changed);
-    // A theme with SD/HD layouts or alt= pictures is rebuilt for the Widescreen and Alternate Background
-    // settings it is now shown with.
-    if (!changed)
-        changed = thmRefreshDisplayLayout();
-    int langChanged = lngSetGuiValue(langID);
+    int langChanged = 0;
+    if (thmIsSplashOnly()) {
+        // First full theme load at boot: apply language + font before loading the theme once
+        // with final video mode, layout/wallpaper flags, colors, view, and font.
+        langChanged = lngSetGuiValue(langID);
+        int targetThemeID = (themeID >= 0) ? themeID : 0;
+        changed = thmSetGuiValue(targetThemeID, 1);
+        if (thmIsSplashOnly() && targetThemeID != 0) {
+            LOG("SETTINGS: initial theme %d failed to load; falling back to built-in theme\n", targetThemeID);
+            changed = thmSetGuiValue(0, 1);
+        }
+    } else {
+        // theme must be set after color, and lng after theme
+        changed = thmSetGuiValue(themeID, changed);
+        // A theme with SD/HD layouts or alt= pictures is rebuilt for the Widescreen and Alternate Background
+        // settings it is now shown with.
+        if (!changed)
+            changed = thmRefreshDisplayLayout();
+        langChanged = lngSetGuiValue(langID);
+    }
 
     guiUpdateScreenScale();
 

@@ -282,6 +282,8 @@ void cacheParkAbsent(int *cacheId, int *uid);
  * the user is waiting on has arrived.
  */
 int cacheHasPendingArt(void);
+int cacheArtNavActive(void);
+int cacheRequestIsSIO2(struct item_list *list, const char *value);
 
 // NO LONGER STUBS. Both were `static inline { return 1; }` for as long as art rode the shared IO
 // worker, which quietly disarmed FIVE call sites that were written expecting them to work:
@@ -317,8 +319,13 @@ static inline void cacheCancelPendingImageLoads(void)
 // running read and observes the abort at the next safe boundary.
 void cacheDropQueuedArt(void);
 // Prune queued art requests belonging to earlier selections on the same list and
-// abort a non-cover in-flight read from an abandoned selection.
+// abort stale in-flight reads (non-covers immediately, slow covers after the grace window).
 void cachePruneStaleFocusArt(unsigned int keepFocusEpoch);
+// Prune any queued visible-neighbour requests not adopted into the current focus epoch after a frame draws.
+void cachePruneStaleVisibleArt(void);
+// Abort any in-flight art read from an earlier selection immediately (including covers),
+// used when switching to the Info screen so Info artwork does not wait behind a scrolled-past cover.
+void cacheAbortStaleFocusArt(void);
 
 // Stop servicing queued cover art for the rest of the process. TEARDOWN ONLY.
 //

@@ -23,6 +23,8 @@
 #include "include/util.h"
 #include "include/pad.h"
 #include "include/system.h"
+#include "include/igrhdd.h"
+#include "include/igrexit_path.h"
 #ifdef RETROACHIEVEMENTS
 #include "include/discsupport.h"
 #endif
@@ -111,6 +113,14 @@ typedef struct
 
 static void poweroffHandler(void *arg);
 
+static int sysModuleLoaded(const void *buffer)
+{
+    for (const void *loaded : g_sysLoadedModBuffer)
+        if (loaded == buffer)
+            return 1;
+    return 0;
+}
+
 int sysLoadModuleBuffer(void *buffer, int size, int argc, char *argv)
 {
 
@@ -123,7 +133,17 @@ int sysLoadModuleBuffer(void *buffer, int size, int argc, char *argv)
         return -1;
     }
 
+    // A module that is already loaded needs no turn. The lock is held for a whole load, the driver's own start
+    // included, which can take seconds (the MX4SIO one waits for the bus the pads and the MMCE cards use). Start
+    // Device asks for the BDM core once per page, on the menu thread, and froze the menu for that long.
+    if (sysModuleLoaded(buffer))
+        return 0;
+
     raii::SemaLock lock(sysLoadModuleLock);
+
+    // Another thread may have loaded it while this one waited.
+    if (sysModuleLoaded(buffer))
+        return 0;
 
     // check we have not reached MAX_MODULES
     for (i = 0; i < MAX_MODULES; i++) {
@@ -135,14 +155,6 @@ int sysLoadModuleBuffer(void *buffer, int size, int argc, char *argv)
     if (i == MAX_MODULES) {
         LOG("WARNING: REACHED MODULES LIMIT (%d)\n", MAX_MODULES);
         return -1;
-    }
-
-    // check if the module was already loaded
-    for (i = 0; i < MAX_MODULES; i++) {
-        if (g_sysLoadedModBuffer[i] == buffer) {
-            LOG("MODULE ALREADY LOADED (%d)\n", i);
-            return 0;
-        }
     }
 
     // load the module. A failed load returns the IOP's own error (KE_NO_MEMORY is -400) so the
@@ -159,6 +171,40 @@ int sysLoadModuleBuffer(void *buffer, int size, int argc, char *argv)
     g_sysLoadedModBuffer[index] = buffer;
 
     return 0;
+}
+
+int sysLoadGenVmcModule(void)
+{
+    if (sysModuleLoaded(&genvmc_irx))
+        return 0;
+    bootTrace("load GENVMC");
+    LOG("[GENVMC]:\n");
+    return sysLoadModuleBuffer(&genvmc_irx, size_genvmc_irx, 0, NULL);
+}
+
+int sysLoadIsofsModule(void)
+{
+    if (sysModuleLoaded(&isofs_irx))
+        return 0;
+    bootTrace("load ISOFS");
+    LOG("[ISOFS]:\n");
+    return sysLoadModuleBuffer(&isofs_irx, size_isofs_irx, 0, NULL);
+}
+
+int sysLoadAudioModules(void)
+{
+    if (sysModuleLoaded(&libsd_irx) && sysModuleLoaded(&audsrv_irx))
+        return 0;
+    if (!sysModuleLoaded(&libsd_irx)) {
+        bootTrace("load LIBSD");
+        LOG("[LIBSD]:\n");
+        int ret = sysLoadModuleBuffer(&libsd_irx, size_libsd_irx, 0, NULL);
+        if (ret < 0)
+            return ret;
+    }
+    bootTrace("load AUDSRV");
+    LOG("[AUDSRV]:\n");
+    return sysLoadModuleBuffer(&audsrv_irx, size_audsrv_irx, 0, NULL);
 }
 
 constexpr int OPL_SIF_CMD_BUFF_SIZE = 1;
@@ -386,21 +432,8 @@ void sysReset(int modload_mask)
     sysLoadModuleBuffer(&usbd_irx, size_usbd_irx, 0, NULL);
 
     if (modload_mask & SYS_LOAD_ISOFS_MODULE) {
-        bootTrace("load ISOFS");
-        LOG("[ISOFS]:\n");
-        sysLoadModuleBuffer(&isofs_irx, size_isofs_irx, 0, NULL);
+        sysLoadIsofsModule();
     }
-
-    bootTrace("load GENVMC");
-    LOG("[GENVMC]:\n");
-    sysLoadModuleBuffer(&genvmc_irx, size_genvmc_irx, 0, NULL);
-
-    bootTrace("load LIBSD");
-    LOG("[LIBSD]:\n");
-    sysLoadModuleBuffer(&libsd_irx, size_libsd_irx, 0, NULL);
-    bootTrace("load AUDSRV");
-    LOG("[AUDSRV]:\n");
-    sysLoadModuleBuffer(&audsrv_irx, size_audsrv_irx, 0, NULL);
 
 #ifdef PADEMU
     int ds3pads = 1; // only one pad enabled
@@ -705,12 +738,28 @@ static int sysModeIsNetBlock(const char *mode_str)
     return !strcmp(mode_str, "BDM_UDP_MODE") || !strcmp(mode_str, "BDM_UFS_MODE") || !strcmp(mode_str, "UDPFS_MODE");
 }
 
+// The console's address for the game: the one the menu last had, DHCP lease included, so a game started
+// from the PC keeps it (the launch takes lwIP down just before this). The network block chain has no DHCP:
+// with no such address it gets the static PS2 IP, netmask and gateway, the same ip= the menu passed it.
+static void sysHandOffAddress(struct EECoreConfig_t *config, const char *mode_str, const u8 *ip, const u8 *netmask, const u8 *gateway)
+{
+    if (sysModeIsNetBlock(mode_str) && (ip[0] | ip[1] | ip[2] | ip[3]) == 0) {
+        sprintf(config->g_ps2_ip, "%d.%d.%d.%d", ps2_ip[0], ps2_ip[1], ps2_ip[2], ps2_ip[3]);
+        sprintf(config->g_ps2_netmask, "%d.%d.%d.%d", ps2_netmask[0], ps2_netmask[1], ps2_netmask[2], ps2_netmask[3]);
+        sprintf(config->g_ps2_gateway, "%d.%d.%d.%d", ps2_gateway[0], ps2_gateway[1], ps2_gateway[2], ps2_gateway[3]);
+        return;
+    }
+    sprintf(config->g_ps2_ip, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+    sprintf(config->g_ps2_netmask, "%u.%u.%u.%u", netmask[0], netmask[1], netmask[2], netmask[3]);
+    sprintf(config->g_ps2_gateway, "%u.%u.%u.%u", gateway[0], gateway[1], gateway[2], gateway[3]);
+}
+
 #ifdef RETROACHIEVEMENTS
-// Modes whose game cannot stream RA telemetry: CF owns the bus, and on UDPBD/UDPFS the block driver owns
-// the NIC (raudp links against the SMB stack's SMAP, which cannot load beside it).
+// Modes whose game cannot stream RA telemetry: CF owns the bus, and UDPBD owns the NIC without
+// ministack. UDPFS (both file and block modes) carries raudp_ms over udpfs_ministack instead.
 static int sysModeHasNoRATelemetry(const char *mode_str)
 {
-    return !strcmp(mode_str, "BDM_CF_MODE") || sysModeIsNetBlock(mode_str);
+    return !strcmp(mode_str, "BDM_CF_MODE") || !strcmp(mode_str, "BDM_UDP_MODE");
 }
 
 #endif
@@ -821,20 +870,27 @@ static unsigned int sendIrxKernelRAM(const char *startup, const char *mode_str, 
 
 #ifdef RETROACHIEVEMENTS
     /*
-      RetroAchievements telemetry leaves the console over the network whatever the
-      game was booted from, so the in-game SMAP + SMSTCPIP pair has to travel in
-      the module table even for a USB launch.
+      RetroAchievements telemetry (and the network gamepad, whose packets arrive
+      through raudp) leaves the console over the network whatever the game was
+      booted from, so the in-game SMAP + SMSTCPIP pair has to travel in the
+      module table even for a USB launch.
 
       DEVIATION from upstream, which sets this unconditionally. It is not free:
       the two modules cost roughly 57 KB of the module storage area
       (OPL_MOD_STORAGE, include/iosupport.h) and put SMAP on the NIC in every
-      game. Gated on the watch list, a RA build launching an untracked game
-      reserves and loads exactly what the default build does.
+      game. Gated on the watch list or an active network gamepad, a RA build
+      launching an untracked game without a net pad reserves and loads exactly
+      what the default build does.
 
       GetWatchCount() is authoritative here because the launch legs have already
       run sbLoadWatchList() by this point; no list means nothing to send.
     */
-    if (!sysModeHasNoRATelemetry(mode_str) && gRATelemetry && host::launch().raWatchCount() > 0)
+    int raNetPad = 0;
+#ifdef PADEMU
+    raNetPad = gEnablePadEmu && (gPadEmuSettings & 0xFF) == PADEMU_SOURCE_NET;
+#endif
+    const int raNeeded = (gRATelemetry && host::launch().raWatchCount() > 0) || raNetPad;
+    if (!sysModeHasNoRATelemetry(mode_str) && raNeeded)
         modules |= CORE_IRX_ETH;
 #endif
     // The network block driver owns the adapter in game; a second SMAP driver must never travel with it.
@@ -969,12 +1025,15 @@ static unsigned int sendIrxKernelRAM(const char *startup, const char *mode_str, 
     }
 
 #ifdef RETROACHIEVEMENTS
-    // RetroAchievements telemetry sender. Registered only alongside the network
-    // modules it imports from -- raudp links against SMAP's SMAPSendPacket, so
-    // shipping it without CORE_IRX_ETH would just fail to load with -200.
+    // RetroAchievements telemetry and network gamepad sender. Standard modes link
+    // raudp against SMAP's SMAPSendPacket (CORE_IRX_ETH); UDPFS modes share the
+    // NIC through udpfs_ministack, so they pack raudp_ms under the same module ID.
     if (modules & CORE_IRX_ETH) {
         irxptr_tab[modcount].info = size_raudp_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_RAUDP);
         irxptr_tab[modcount++].ptr = (void *)&raudp_irx;
+    } else if ((modules & (CORE_IRX_UDPFS | CORE_IRX_UDPFS_FILES)) && raNeeded) {
+        irxptr_tab[modcount].info = size_raudp_ms_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_RAUDP);
+        irxptr_tab[modcount++].ptr = (void *)&raudp_ms_irx;
     }
 #endif
 
@@ -1372,6 +1431,8 @@ int sysAddHistoryRecord(const char *filename)
     // late write right before the IOP reset that made the card switch folders during the game's start, and a
     // failed write can still have written to the card (the folder, or a truncated file), so the caller still
     // watches for the card's switch. A failed write costs this launch its history record, not the game.
+    // No art worker check: the history goes through libmc (mcserv's own RPC channel), not the fileXio
+    // channel a stuck cover read can hold, and every card call is bounded (see OSDHistory.cpp).
     AddHistoryRecordUsingFullPath(filename);
     snprintf(sysHistoryRecorded, sizeof(sysHistoryRecorded), "%s", filename);
     return 1;
@@ -1460,6 +1521,8 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
 
     ethGetNetConfig(local_ip_address, local_netmask, local_gateway);
 #if (!defined(__DEBUG) && !defined(_DTL_T10000))
+    // Written through libmc, so an art worker cacheEnd() abandoned inside fileXio cannot block it,
+    // and every card call is bounded (see OSDHistory.cpp).
     if (strcmp(sysHistoryRecorded, filename) != 0) // not already written early by the launch path
         AddHistoryRecordUsingFullPath(filename);
     sysHistoryRecorded[0] = '\0';
@@ -1471,7 +1534,9 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
     // Disable sound effects via libsd, to prevent some games with improper initialization from inadvertently using digital effect settings from other software.
     sysLaunchMark(LAUNCH_MARK_LOADER);
     LOG("[CLEAREFFECTS]:\n");
-    sysLoadModuleBuffer(&cleareffects_irx, size_cleareffects_irx, 0, NULL);
+    if (sysLoadModuleBuffer(&libsd_irx, size_libsd_irx, 0, NULL) >= 0)
+        sysLoadModuleBuffer(&cleareffects_irx, size_cleareffects_irx, 0, NULL);
+    sysLaunchMark(LAUNCH_MARK_CLEAREFFECTS);
 
     // Wipe the low user memory region, since this region might not be wiped after OPL's EE core is installed.
     // Start wiping from 0x00084000 instead (as the HDD Browser does), as the alarm patch is installed at 0x00082000.
@@ -1628,6 +1693,23 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
     else if (!(compatflags & COMPAT_MODE_6))
         LOG("IGR stack: using the EE-core fallback\n");
 
+    void *igrExitEntry = NULL;
+    unsigned int igrExitBlobSize = 0;
+    if (!(compatflags & COMPAT_MODE_6) && ModuleStorage == (void *)OPL_MOD_STORAGE &&
+        igrClassifyHddPath(gExitPath) != IGR_HDD_MODE_NONE) {
+        u8 *at = (u8 *)ModuleStorage + ModuleStorageSize;
+        unsigned int room = (u32)at < igrStackLimit ? igrStackLimit - (u32)at : 0;
+        int rc = sysBuildIgrHddBlob(gExitPath, gEnableDebug, at, room, &igrExitBlobSize);
+        if (rc > 0) {
+            igrExitEntry = at;
+            ModuleStorageSize += igrExitBlobSize;
+            LOG("IGR HDD exit blob: %u bytes at %p (room %u)\n", igrExitBlobSize, igrExitEntry, room);
+        } else {
+            igrExitBlobSize = 0;
+            LOG("IGR HDD exit blob not placed (rc=%d, room=%u) for %s\n", rc, room, gExitPath);
+        }
+    }
+
 #ifdef IGR_OVERLAY
     if (igrOvlPlaced)
         ModuleStorageSize = IGROVL_BASE + IGROVL_SIZE - (u32)ModuleStorage;
@@ -1706,12 +1788,7 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
     host::launch().fillCoreConfig(config, discMode, NULL, 0);
 #endif
 
-    sprintf(config->g_ps2_ip, "%u.%u.%u.%u", local_ip_address[0], local_ip_address[1], local_ip_address[2], local_ip_address[3]);
-    // The network block chain has no DHCP: it takes the static PS2 IP, the same ip= the menu passed it.
-    if (sysModeIsNetBlock(mode_str))
-        sprintf(config->g_ps2_ip, "%d.%d.%d.%d", ps2_ip[0], ps2_ip[1], ps2_ip[2], ps2_ip[3]);
-    sprintf(config->g_ps2_netmask, "%u.%u.%u.%u", local_netmask[0], local_netmask[1], local_netmask[2], local_netmask[3]);
-    sprintf(config->g_ps2_gateway, "%u.%u.%u.%u", local_gateway[0], local_gateway[1], local_gateway[2], local_gateway[3]);
+    sysHandOffAddress(config, mode_str, local_ip_address, local_netmask, local_gateway);
 
 
 #ifdef PADEMU
@@ -1737,6 +1814,7 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
     config->ModStorageStart = ModuleStorage;
     config->ModStorageEnd = ModuleStorageEnd;
     config->igrStack = igrStack;
+    config->igrExitEntry = igrExitEntry;
 
     snprintf(config->GameID, sizeof(config->GameID), "%s", filename);
 #ifdef RETROACHIEVEMENTS
@@ -1794,7 +1872,7 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
 
     // PS2LOGO Caller, based on l_oliveira & SP193 tips
     // Don't call LoadExecPS2 here because it will wipe all memory above the EE core, making it impossible to pass data via pointers.
-    if (EnablePS2Logo) { // Not all roms have PS2LOGO
+    if (EnablePS2Logo && !gArtAbandoned) { // Not all roms have PS2LOGO; skip open while abandoned art worker holds fileXio
         int fd = 0;
         if ((fd = open("rom0:PS2LOGO", O_RDONLY)) >= 0) {
             close(fd);

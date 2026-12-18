@@ -93,6 +93,11 @@ struct UIItem diaRAConfig[] = {
     {UI_BOOL, NETCFG_RA_NETPAD, 1, 1, _STR_HINT_RA_NETPAD, 0, 0, {.intvalue = {0, 0}}},
     {UI_BREAK},
 
+    {UI_LABEL, 0, 1, 1, -1, -40, 0, {.label = {NULL, _STR_RA_PCGAMES}}},
+    {UI_SPACER},
+    {UI_BOOL, NETCFG_RA_PCGAMES, 1, 1, _STR_HINT_RA_PCGAMES, 0, 0, {.intvalue = {0, 0}}},
+    {UI_BREAK},
+
     {UI_LABEL, 0, 1, 1, -1, -40, 0, {.label = {NULL, _STR_RA_FLUSH}}},
     {UI_SPACER},
     {UI_BOOL, NETCFG_RA_FLUSH, 1, 1, _STR_HINT_RA_FLUSH, 0, 0, {.intvalue = {0, 0}}},
@@ -977,6 +982,11 @@ struct UIItem diaDateTimeConfig[] = {
     {UI_BREAK},
 
 #if LITE_HAS_TCPIP
+    {UI_LABEL, DATETIME_AUTO_LBL, 1, 1, -1, -40, 0, {.label = {NULL, _STR_DATE_TIME_AUTO}}},
+    {UI_SPACER},
+    {UI_BOOL, DATETIME_AUTO, 1, 1, _STR_HINT_DATE_TIME_AUTO, 0, 0, {.intvalue = {0, 0}}},
+    {UI_BREAK},
+
     {UI_BUTTON, DATETIME_SYNC, 1, 1, _STR_HINT_DATE_TIME_SYNC, 0, 0, {.label = {NULL, _STR_DATE_TIME_SYNC}}},
     {UI_BREAK},
 #endif

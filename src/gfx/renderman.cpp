@@ -15,6 +15,7 @@
 #include "include/ioman.h"
 #include "include/texmanager.h"
 #include "include/diaglog.h"
+#include "include/guiframe.h"
 
 // Allocateable space in vram, as indicated in GsKit's code
 #define __VRAM_SIZE 4194304
@@ -35,17 +36,21 @@ static u32 hiresLastGsIrqs = 0;
 static u32 hiresSilentVBlanks = 0;
 
 // gsKit's HIRES hsync_callback clears GS_CSR.HSINT at entry and exits without re-arming GS_IMR.
-// Because INTC_GS is rising-edge triggered on ((GS_CSR & ~GS_IMR) != 0), an HSync arriving before
-// the handler finishes can leave GS_CSR.HSINT latched high so INTC_GS never fires again, stalling
-// both dma_to_gs_thread (__sema_hsync_id) and the GUI thread (__sema_vsync_id).
+// Because INTC_GS is rising-edge triggered on ((GS_CSR & 0x1F) & ~((GS_IMR >> 8) & 0x1F)) != 0,
+// an HSync or VSync arriving before the handler finishes can leave the OR-line latched high so
+// INTC_GS never fires again, stalling both dma_to_gs_thread (__sema_hsync_id) and the GUI thread
+// (__sema_vsync_id). Mask all five GS interrupt bits (0xFF00) before restoring GS_IMR so another
+// unmasked latched bit (such as VSINT) cannot hold the OR-line high and suppress the 0 -> 1 edge.
 static int rmHiresGsRearm(int cause)
 {
     constexpr u64 hsint = 1u << 2;
+    constexpr u64 vsint = 1u << 3;
     (void)cause;
     ++hiresGsIrqs;
-    if (*GS_CSR & hsint) {
-        const u64 imr = iGsGetIMR();
-        iGsPutIMR(imr | (1u << 10));
+    const u64 imr = iGsGetIMR();
+    const u64 active = (~(imr >> 8)) & (hsint | vsint);
+    if (*GS_CSR & active) {
+        iGsPutIMR(0xFF00);
         iGsPutIMR(imr);
     }
     ExitHandler();
@@ -53,21 +58,26 @@ static int rmHiresGsRearm(int cause)
 }
 
 // Safety net on INTC_VBLANK_S (a separate EE interrupt line): if INTC_GS goes silent for two
-// consecutive VBlanks, re-arm HSync. Leave VSINT for gsKit to reset its scanline
-// counter and wait for a real DMA completion before releasing any textures.
+// consecutive VBlanks, mask all GS interrupt bits (0xFF00) so the OR-line drops to 0, clear
+// latched HSINT while keeping VSINT intact for gsKit, and unmask HSync. If INTC_GS stays silent
+// through two more VBlanks, escalate and clear VSINT as well so a stuck VSINT cannot hold the
+// line wedged.
 static int rmHiresVBlankGuard(int cause)
 {
     constexpr u64 hsint = 1u << 2;
+    constexpr u64 vsint = 1u << 3;
     constexpr u64 hsmsk = 1u << 10;
     (void)cause;
     if (hiresGsIrqs == hiresLastGsIrqs) {
-        if (++hiresSilentVBlanks >= 2) {
+        ++hiresSilentVBlanks;
+        if (hiresSilentVBlanks == 2 || hiresSilentVBlanks >= 4) {
             const u64 imr = iGsGetIMR();
-            iGsPutIMR(imr | hsmsk);
-            *GS_CSR = hsint;
+            iGsPutIMR(0xFF00);
+            *GS_CSR = (hiresSilentVBlanks >= 4) ? (hsint | vsint) : hsint;
             iGsPutIMR(imr & ~hsmsk);
             iEnableIntc(INTC_GS);
-            hiresSilentVBlanks = 0;
+            if (hiresSilentVBlanks >= 4)
+                hiresSilentVBlanks = 0;
         }
     } else {
         hiresLastGsIrqs = hiresGsIrqs;
@@ -1057,10 +1067,13 @@ int Renderer::wideScale(int x)
 // Get the pixel aspect ratio (how wide or narrow are the pixels?)
 float Renderer::getPAR()
 {
-    float fPAR = (float)rm_mode_table[vmode_].PAR2 / (float)rm_mode_table[vmode_].PAR1;
+    int mode = vmode_;
+    if (mode < RM_VMODE_AUTO || mode >= NUM_RM_VMODES)
+        mode = RM_VMODE_AUTO;
+    float fPAR = (float)rm_mode_table[mode].PAR2 / (float)rm_mode_table[mode].PAR1;
 
     // In anamorphic mode the pixels are stretched to 16:9
-    if ((dar_ == RM_ARATIO_16_9) && (rm_mode_table[vmode_].aratio == RM_ARATIO_4_3))
+    if ((dar_ == RM_ARATIO_16_9) && (rm_mode_table[mode].aratio == RM_ARATIO_4_3))
         fPAR *= 0.75f;
 
     // In interlaced frame mode, the pixel are (virtually) twice as high
@@ -1165,6 +1178,11 @@ void rmEndFrame(bool updaterWait)
         gRenderer.drawCrtFilter();
     gRenderer.endFrame(updaterWait);
     rmFramesDrawn++;
+    // The HUD's frame clock (F<last>/<worst>) ticks on EVERY presented frame, not only the main menu's.
+    // Dialogs (About, Settings pages, message boxes) run their own rmStartFrame/rmEndFrame loop; when the
+    // clock lived in guiEndFrame it saw the whole time a dialog was open as one frame, and the HUD then
+    // reported e.g. F16/6132 -- a "6 s stall" that was only the About screen being read.
+    gFrames.endFrame();
 }
 
 void rmDiscardFrame(void)

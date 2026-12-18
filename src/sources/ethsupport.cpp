@@ -1678,6 +1678,7 @@ void EthSource::launch(item_list_t *itemList, int id, config_set_t *configSet)
     // launch. Absent is normal -- the game is simply not tracked.
     if (!sbGameRAOff(configSet))
         sbLoadWatchList(gEthSupport.prefix(), game->startup);
+    sbSettleNetPad(configSet, (struct cdvdman_settings_common *)((u8 *)cdvdmanIrx + i), 0);
 #endif
     if ((result = sbLoadCheats(gEthSupport.prefix(), game->startup, configSet)) < 0) {
         // #265: let the user back out instead of sitting through the whole load. The helper does
@@ -1792,6 +1793,7 @@ void EthSource::launch(item_list_t *itemList, int id, config_set_t *configSet)
 
     if (configGetStrCopy(configSet, CONFIG_ITEM_ALTSTARTUP, filename, sizeof(filename)) == 0)
         strcpy(filename, game->startup);
+    sysAddHistoryRecord(filename);
     // MMCE cross-device game-id (#261): push the disc id to a present MMCE card before the SMB teardown
     // (self-probes mmce0/mmce1; no-ops if no card / feature off). Read `game` before deinit frees it.
     mmceSendGameID(game->startup, NULL, 0);     // the OPL-core leg: nothing to protect, no -mc args
@@ -1817,14 +1819,7 @@ static const char *ethReadOnlyCfgDir(char *cfgDir, int size)
         return NULL;
     size_t len = strlen(home);
     snprintf(cfgDir, size, "%s%sCFG/", home, (home[len - 1] == '/' || home[len - 1] == ':') ? "" : "/");
-    // A memory card home has no CFG folder, and saving the settings does not create one. Once per folder.
-    if (strcmp(madeCfgDir, cfgDir) != 0) {
-        char dir[256];
-        snprintf(dir, sizeof(dir), "%s", cfgDir);
-        dir[strlen(dir) - 1] = '\0';
-        if (mkdir(dir, 0777) == 0 || errno == EEXIST) // a failure is tried again on the next selection
-            snprintf(madeCfgDir, sizeof(madeCfgDir), "%s", cfgDir);
-    }
+    sbMakeCfgDirOnce(cfgDir, madeCfgDir, sizeof(madeCfgDir));
     return cfgDir;
 }
 

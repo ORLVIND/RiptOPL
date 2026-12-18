@@ -41,6 +41,7 @@
 #include "include/ethsupport.h"
 #include "include/udpfssupport.h"
 #include "include/httpsupport.h"
+#include "include/clocksync.h"
 #include "include/hddsupport.h"
 #include "include/appsupport.h"
 #include "include/favsupport.h"
@@ -273,6 +274,7 @@ int gRAMode;
 int gRAHostIp[4];
 int gRAExperimentalCards;
 int gRANetPad;
+int gRAPcGames;
 int gRAFlush;
 #endif
 int gEnableArt;
@@ -328,6 +330,7 @@ char gExitPath[256];
 int gExitMenu; // EXIT_MENU_*: where the main menu's Exit goes
 int gClockZone = CLOCK_ZONE_CONSOLE;
 int gClockSummer;
+int gClockSync;
 int gShowClock;
 int gShowTemperature;
 int gCrtFilter;
@@ -383,6 +386,10 @@ void moduleUpdateMenuInternal(opl_io_module_t *mod, int themeChanged, int langCh
 {
     if (!mod->support)
         return;
+
+    mod->menuItem.icon_id = gsOf(mod->support)->iconId(mod->support);
+    if (mod->menuItem.text == NULL || mod->menuItem.text_id >= 0)
+        mod->menuItem.text_id = gsOf(mod->support)->textId(mod->support);
 
     if (langChanged) {
         guiUpdateScreenScale();
@@ -623,11 +630,10 @@ void initAllSupport(int force_reinit)
     if (gBootInProgress)
         diagLog("boot: MMCE start stage done (enabled drivers may still be loading in the background)");
 
-    // Arm the MMCE GameID transport at boot and on every settings apply -- instead
-    // of deferring it to itemLaunchMMCE.
-    if (gMMCEEnableGameID && !gBootInProgress)
-        mmceArmGameIDTransport();
 #endif
+    // MX4SIO needs the shared-SIO2 guard even when explicit GameID is off.
+    if ((gMMCEEnableGameID || gEnableMX4SIO) && !gBootInProgress)
+        mmceArmGameIDTransport();
 
 #ifdef RETROACHIEVEMENTS
     // deinitAllSupport stopped the menu's network gamepad (NBD server, NIC swap): bring it back.
@@ -642,6 +648,7 @@ void deinitAllSupport(int exception, int modeSelected)
 #ifdef RETROACHIEVEMENTS
     raNetPadMenuStop(); // the menu's network gamepad lets go of its socket before any teardown
 #endif
+    clockSyncStop(); // Set at Startup: end it, and take down a network that only it uses
     for (int i = 0; i < MODE_COUNT; i++) {
         if (list_support[i].support != NULL)
             moduleCleanup(&list_support[i], exception, modeSelected);
@@ -884,7 +891,9 @@ static void updateMenuFromGameList(opl_io_module_t *mdl)
                 if (passes == 2 && ((pass == 0) != (isFolderRow != 0)))
                     continue;
                 // Hide Game: a hidden game leaves every list until Show Hidden Games lists it again.
-                if (!isFolderRow && !gShowHidden && hiddenRow(mdl->support, i))
+                int offerHide = 0;
+                const int hiddenNow = !isFolderRow && hiddenRowInfo(mdl->support, i, &offerHide);
+                if (hiddenNow && !gShowHidden)
                     continue;
 
                 gup = guiOpCreate(GUI_OP_APPEND_MENU);
@@ -917,6 +926,8 @@ static void updateMenuFromGameList(opl_io_module_t *mdl)
                 gup->submenu.autoStart = 0;
                 gup->submenu.isFolder = isFolderRow;
                 gup->submenu.lastPlayed = (gAutosort == AUTOSORT_LAST_PLAYED && !isFolderRow) ? recentRankForRow(mdl->support, i, gup->submenu.text) : 0;
+                // The game menu reads this, never the source's rows or hidden.txt (menuHiddenState).
+                gup->submenu.hideState = offerHide ? (hiddenNow ? 2 : 1) : 0;
 
                 // Neither auto-select targets a folder row (no startup). The remembered cursor
                 // wins over last-played: it is where the user actually was. Only the persisted
@@ -1121,7 +1132,14 @@ void menuUpdateHook()
             const bool forced = (int)(bdmGetForcedGeneration() - invalidatedGeneration) > 0;
             invalidatedGeneration = gen;
             cacheInvalidateFailMemo();
-            artIndexInvalidate();   // the listing is only as current as the device it was read from
+            // The listing is only as current as the device it was read from. A hardware event describes
+            // massN: only (see below), so it drops only the BDM listings, an exFAT HDD's among them. An APA
+            // HDD's ART folder (pfs0:) is still what it was, and listing it again costs a whole directory
+            // sweep on the art worker.
+            if (forced)
+                artIndexInvalidate();
+            else
+                artIndexInvalidateDevice("mass");
             bgmInvalidateDefault();
             if (forced) {
                 vcdInvalidateGameIds();
@@ -1340,12 +1358,15 @@ void clearErrorMessageIf(int strId)
     setErrorMessageWithCode(keepId, keepCode);
 }
 
+static volatile int gFallbackFontCancel = 0;
+static volatile int gFallbackFontRunning = 0;
+
 void reset(void)
 {
 #ifdef RETROACHIEVEMENTS
     raNetPadMenuStop(); // no socket may outlive the IOP it lives on
 #endif
-    sysReset(SYS_LOAD_MC_MODULES | SYS_LOAD_USB_MODULES | SYS_LOAD_ISOFS_MODULE);
+    sysReset(SYS_LOAD_MC_MODULES | SYS_LOAD_USB_MODULES);
     // The IOP lost every module; the sources' own "loaded" latches must forget them too, or the
     // next initAllSupport skips loading them (NBD server stop left iLink/MX4SIO/HDD/UDPBD dead).
     bdmIopWasReset();
@@ -1400,13 +1421,12 @@ int gArtAbandoned = 0;
 // wedged art read must not freeze the loading screen forever, and a straggler request cannot
 // survive the handoff target's own IOP reset anyway (ee_core / Neutrino / POPSTARTER all reset it).
 //
-// ⚠ THE UNITS ARE NOT MILLISECONDS. ioBlockOpsTimed spends one delay(1) per tick, and delay() is a
-// NOP spin of 0x01000000 iterations x 4 nops (util.c) -- about a QUARTER SECOND on a 294 MHz EE, not
-// a millisecond. The old values were written as if they were ms, so the "~10 s" launch budget above
-// was really on the order of forty MINUTES and the "1 s" exit budget several minutes. Neither was a
-// bound in any sense that mattered; a launch pressed with covers queued simply waited for all of
-// them. Values below are the ORIGINAL INTENT expressed in real ticks. If delay() is ever given a
-// real time base, convert these with it -- do not just scale the numbers again.
+// ⚠ THE UNITS ARE NOT MILLISECONDS. A tick of ioBlockOpsTimed is a quarter second. It used to be one
+// delay(1), a NOP spin of 0x01000000 iterations x 4 nops (util.c) of about that length; the drain now
+// sleeps in 10 ms steps and counts a tick per 250 ms of them (IoQueue::blockOps), which kept these
+// values. The old values were written as if they were ms, so the "~10 s" launch budget above was
+// really on the order of forty MINUTES and the "1 s" exit budget several minutes. Neither was a bound
+// in any sense that mattered; a launch pressed with covers queued simply waited for all of them.
 constexpr int EXIT_IO_DRAIN_TICKS = 4;    // ~1 s
 constexpr int LAUNCH_IO_DRAIN_TICKS = 40; // ~10 s, as the paragraph above always meant
 
@@ -1426,6 +1446,7 @@ void deinitEx(int exception, int modeSelected, int modeSelected2)
         guiFadeCurrentScreenToBlack();
     }
     guiRenderHandoffStep(1, 1);
+    menuWatchHandoff(); // teardown holds the launch frame and can exceed the 8 s menu stall window
     if (gLaunchDiag)
         launchDiagMark(5); // the handoff screen is up -- the io/art drain below runs next
 
@@ -1452,6 +1473,7 @@ void deinitEx(int exception, int modeSelected, int modeSelected2)
     bgmQuiesce();
 
     // block all io ops, wait for the ones still running to finish (BOUNDED -- see the note above)
+    gFallbackFontCancel = 1;
     ioBlockOpsTimed(1, gDeinitTerminal ? EXIT_IO_DRAIN_TICKS : LAUNCH_IO_DRAIN_TICKS);
 
     // Drain is finished: one step along before the device teardown.
@@ -1474,6 +1496,7 @@ void deinitEx(int exception, int modeSelected, int modeSelected2)
     else
         unloadPads();
 
+    clockSyncStop(); // as in deinitAllSupport
     for (int i = 0; i < MODE_COUNT; i++) {
         if (list_support[i].support != NULL) {
             int spared = (modeSelected2 >= 0 && list_support[i].support->mode == modeSelected2);
@@ -1482,7 +1505,6 @@ void deinitEx(int exception, int modeSelected, int modeSelected2)
     }
 
     // The last frame OPL draws (both buffers): it stays on screen until the next program sets up the GS.
-    menuWatchHandoff();
     guiRenderHandoffStep(3, 2);
     if (gLaunchDiag)
         launchDiagMark(7); // per-module teardown done -- audioEnd/ioEnd run next
@@ -1491,7 +1513,10 @@ void deinitEx(int exception, int modeSelected, int modeSelected2)
     guiEnd();
     menuEnd();
     lngEnd();
-    fntEnd();
+    // If the bounded IO drain timed out while the fallback font probe is still running,
+    // leave the font subsystem intact for the abandoned IO worker (matches gArtAbandoned / ioEnd).
+    if (!gFallbackFontRunning)
+        fntEnd();
     thmEnd();
     rmEnd();
     menuWatchStop(); // diagnostic builds: no VBlank handler or exception hooks survive the handoff
@@ -1516,6 +1541,7 @@ static void deinitWithTransition(int exception, int modeSelected, int terminal)
         guiFadeCurrentScreenToBlack();
     }
     guiRenderHandoffStep(1, 1);
+    menuWatchHandoff(); // teardown holds the launch frame and can exceed the 8 s menu stall window
     if (gLaunchDiag)
         launchDiagMark(5); // the handoff screen is up -- the io/art drain below runs next
 
@@ -1542,6 +1568,7 @@ static void deinitWithTransition(int exception, int modeSelected, int terminal)
     bgmQuiesce();
 
     // block all io ops, wait for the ones still running to finish (BOUNDED -- see the note above)
+    gFallbackFontCancel = 1;
     ioBlockOpsTimed(1, gDeinitTerminal ? EXIT_IO_DRAIN_TICKS : LAUNCH_IO_DRAIN_TICKS);
 
     // Drain is finished: one step along before the device teardown.
@@ -1569,7 +1596,6 @@ static void deinitWithTransition(int exception, int modeSelected, int terminal)
     deinitAllSupport(exception, modeSelected);
 
     // The last frame OPL draws (both buffers): it stays on screen until the next program sets up the GS.
-    menuWatchHandoff();
     guiRenderHandoffStep(3, 2);
     audioEnd();
     sysLaunchMark(LAUNCH_MARK_AUDIO_END);
@@ -1577,7 +1603,10 @@ static void deinitWithTransition(int exception, int modeSelected, int terminal)
     guiEnd();
     menuEnd();
     lngEnd();
-    fntEnd();
+    // If the bounded IO drain timed out while the fallback font probe is still running,
+    // leave the font subsystem intact for the abandoned IO worker (matches gArtAbandoned / ioEnd).
+    if (!gFallbackFontRunning)
+        fntEnd();
     thmEnd();
     sysLaunchMark(LAUNCH_MARK_MENU_END);
     rmEnd();
@@ -1808,10 +1837,15 @@ static void bootDisplayPeek(void)
     LOG("BOOT display peek: %s vmode=%d wide=%d\n", path, gVMode, gWideScreen);
 }
 
+static int gSafeBoot = 0;
+static void deferredFallbackFontInit(void);
+
 static void init(void)
 {
     // default variable values
     setDefaults();
+    gFallbackFontCancel = 0;
+    gFallbackFontRunning = 0;
 
     bootTrace("pad driver");
     padInit(0);
@@ -1833,7 +1867,7 @@ static void init(void)
     menuInit();
 
     menuWatchStep(MENUWATCH_BOOT_PADS);
-    startPads();
+    padStatus = startPads();
 
     bdmInitSemaphore();
 
@@ -1860,6 +1894,7 @@ static void init(void)
     menuWatchStep(MENUWATCH_BOOT_SETTINGS);
     gBootInProgress = 1; // gate the in-initAllSupport greeting redraws to the boot pass only (#297)
     const int safeBoot = getKeyPressed(KEY_START);
+    gSafeBoot = safeBoot;
     if (!safeBoot) {
         // Show the boot splash (not guiRenderTextScreen(), which calls guiShow()
         // and would draw the not-yet-ready main menu as a garbled landing page
@@ -1885,21 +1920,14 @@ static void init(void)
         gWideScreen = defaultWideScreen;
         applyConfig(-1, -1, 0);
     }
-    // _loadConfig may move the settings home away from the boot folder: resolve the optional title
-    // font only now, from the final settings owner.
-    // START is the safe boot: it reads nothing optional from the card before the first frame.
-    if (!safeBoot) {
-        diagLog("boot: loading fallback title font");
-        lngInitFallbackFont();
-        diagLog("boot: fallback title font check complete");
-    }
     guiSetBootStatus(_l(_STR_BOOT_READY));
     guiRenderGreetingScreen();
     gBootInProgress = 0;
 
 
-    // queue deffered init of sound effects, which will take place after the preceding initialization steps within the queue are complete.
-    ioPutRequest(IO_CUSTOM_SIMPLEACTION, reinterpret_cast<void *>(&deferredAudioInit));
+    // queue deferred init of sound effects only when at least one audio feature is enabled.
+    if (gEnableSFX || gEnableBootSND || gEnableBGM)
+        ioPutRequest(IO_CUSTOM_SIMPLEACTION, reinterpret_cast<void *>(&deferredAudioInit));
 }
 
 static void deferredInit(void)
@@ -1912,8 +1940,13 @@ static void deferredInit(void)
     if (id)
         guiDeferUpdate(id);
 
-    if (gMMCEEnableGameID)
+    if (gMMCEEnableGameID || gEnableMX4SIO)
         ioPutRequest(IO_CUSTOM_SIMPLEACTION, reinterpret_cast<void *>(&mmceArmGameIDTransport));
+    // _loadConfig may move the settings home away from the boot folder: resolve the optional title
+    // font asynchronously from the final settings owner after GUI_INIT_DONE so boot does not block
+    // on memory-card misses. START is the safe boot and skips optional card probes.
+    if (!gSafeBoot)
+        ioPutRequest(IO_CUSTOM_SIMPLEACTION, reinterpret_cast<void *>(&deferredFallbackFontInit));
 
     // Boot onto the configured Default Menu -- but if that mode has no registered support (its
     // device never initialised, or the config named a mode this build defers), fall through to a
@@ -2023,13 +2056,31 @@ static void deferredAudioInit(void)
 {
     int ret;
 
+    if (!gEnableSFX && !gEnableBootSND && !gEnableBGM)
+        return;
+
     guiSetBootStatusSticky(_l(_STR_BOOT_LOADING_SOUNDS)); // boot-step localizer (IO thread) -- see gui.c
     audioInit();
-    ret = sfxInit(1);
-    if (ret < 0)
-        LOG("sfxInit: failed to initialize - %d.\n", ret);
-    else
-        LOG("sfxInit: %d samples loaded.\n", ret);
+    if (gEnableSFX || gEnableBootSND) {
+        ret = sfxInit(gEnableBootSND);
+        if (ret < 0)
+            LOG("sfxInit: failed to initialize - %d.\n", ret);
+        else
+            LOG("sfxInit: %d samples loaded.\n", ret);
+    } else {
+        audioSetVolume();
+    }
+}
+
+static void deferredFallbackFontInit(void)
+{
+    gFallbackFontRunning = 1;
+    if (!gFallbackFontCancel) {
+        diagLog("boot: loading fallback title font");
+        lngInitFallbackFont();
+        diagLog("boot: fallback title font check complete");
+    }
+    gFallbackFontRunning = 0;
 }
 
 // ----------------------------------------------------------
@@ -2139,6 +2190,9 @@ void miniInit(int mode, int ataOnly)
                 configGetInt(configOPL, CONFIG_OPL_HDD_CACHE, &hddCacheSize);
         }
     }
+    // Also cover history-triggered switching in MX4SIO argv launches without saved settings.
+    if (mode == BDM_MODE && gEnableMX4SIO)
+        mmceLoadModules();
     // The saved network, as _loadConfig reads it. A tracked RA game raises the network before it
     // starts; without these it came up on the defaults (static 192.168.1.10), not the user's DHCP
     // or address, and the PC never heard it.
@@ -2365,6 +2419,7 @@ int main(int argc, char *argv[])
 #ifdef RETROACHIEVEMENTS
     raNetPadMenuStart(); // only with the experimental network gamepad on; queued behind deferredInit
 #endif
+    clockSyncStart(&guiClockWriteUtc); // Date and Time > Set at Startup, off by default; queued the same way
 
     guiIntroLoop();
     diagLog("boot: the menu is up; settings from %s", configGetDir());

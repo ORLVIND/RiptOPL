@@ -180,6 +180,7 @@ enum CONFIG_INDEX {
 #define CONFIG_OPL_EXIT_PATH            "exit_path"
 #define CONFIG_OPL_CLOCK_ZONE           "clock_zone"       // minutes east of UTC, or CLOCK_ZONE_CONSOLE (default)
 #define CONFIG_OPL_CLOCK_SUMMER         "clock_summer"     // 1 adds an hour; used only with a chosen clock_zone
+#define CONFIG_OPL_CLOCK_SYNC           "clock_sync"       // 1 sets the clock from the Internet at every start; default 0
 #define CONFIG_OPL_SHOW_CLOCK           "show_clock"       // 1 draws the theme's DateTimeText (main-menu clock); default 0
 #define CONFIG_OPL_SHOW_TEMPERATURE     "show_temperature" // 1 shows the console temperature (TemperatureText, Start menu); default 0
 #define CONFIG_OPL_CRT_FILTER           "crt_filter"       // 1 draws scanlines over the menu (never games); default 0
@@ -265,6 +266,7 @@ enum CONFIG_INDEX {
 #define CONFIG_OPL_RA_HOST_IP            "ra_host_ip"
 #define CONFIG_OPL_RA_EXPERIMENTAL_CARDS "ra_experimental_cards"
 #define CONFIG_OPL_RA_NETPAD             "ra_netpad"
+#define CONFIG_OPL_RA_PCGAMES            "ra_pc_games"
 #define CONFIG_OPL_RA_FLUSH              "ra_flush"
 #endif
 

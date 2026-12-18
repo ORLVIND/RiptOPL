@@ -34,8 +34,8 @@ struct MmceSlotState
     // a refresh on an unchanged card skips the redundant burst. Reset by init and on card removal.
     char foldersCreatedFor[40] = {0};
     unsigned char folderRetries = 0;
-    // 1 once this slot has ever seen a card: the debounced presence probe only pays its retry
-    // budget for a card we have already seen -- an empty slot must not pay ~1.0s of timeouts per refresh.
+    // 1 once this slot has ever seen a card: only then does an empty slot get the retry budget, and only at init and
+    // before a launch. An empty slot must not pay ~1.0s of timeouts per refresh.
     unsigned char everResolved = 0;
     unsigned char present = 0;
     // Per-slot THM/LNG registration latches (reset on card removal so a swapped card's assets register).
@@ -45,7 +45,9 @@ struct MmceSlotState
 
     void getDeviceRoot(char *root, size_t size) const;
     void refreshArtRoots();
-    void probePresence();
+    // poll: the idle poll. It asks an empty slot once; init and the launch check ask a slot that has held a card up
+    // to MMCE_PRESENCE_PROBE_MAX times. A card that answers counts as gone only after that many failed asks, either way.
+    void probePresence(bool poll = false);
     void resetState(int slot);
     base_game_info_t *activeGame(item_list_t *itemList, int id);
 };
@@ -56,40 +58,29 @@ class MmceSupport
 {
 public:
     // Module/transport lifecycle. The public mmceLoadModules/mmceArmGameIDTransport/mmceSendGameID/
-    // mmceGameIdSettle/mmceReset entry points (include/mmcesupport.h) are thin forwarders to these.
+    // mmceReset entry point (include/mmcesupport.h) is a thin forwarder to these.
     void loadModules();
     void armGameIDTransport();
     // Push the selected game's disc id to eligible present card(s) for per-game folder switching.
-    // 1 = settled, 0 = not sent, -1 = sent to at least one slot but unconfirmed.
-    int sendGameID(const char *startup, const char *protectMcPath, int vmcSlotMask, const char *extraArgs);
-    // Bounded post-GameID settle for cross-device launches sharing SIO2 with the MMCE (MX4SIO, S7):
-    // 0 = settled, -1 = expired. Never blocks the launch.
+    // 0 = not sent, -1 = sent asynchronously.
+    int sendGameID(const char *startup, const char *neutrinoPath, int vmcSlotMask, const char *extraArgs);
+    // Shared-SIO2 settle for MX4SIO only.
     int gameIdSettle(int timeoutMs);
-    // MMCE-hosted launches only: wait, bounded and on screen, until every slot the last send
-    // targeted answers and is not swapping. Nothing to do when no send was made this launch.
-    void waitSwapDone(const char *why);
-    // The same wait on a given slot; 1 when a swap was waited out. *start carries a START press
-    // across the looks of one wait (waitBeforeHandoff's slots); NULL for a single look.
+    // Recover a failed device probe, not a routine launch gate.
     int waitSwapDoneOn(const char *device, const char *why, int *start);
-    // Last look before the IOP handoff, always ending on the game's own slot; 1 when a swap was waited out.
-    int waitBeforeHandoff(const char *gameDevice);
-    // After the OSD history write: wait out the card's own folder switch on the game's slot (bounded).
-    int waitHistorySwitch(const char *device, const char *why);
     // Reset present MMCE cards to the default channel and clear GameID.
     int resetCards();
 
     // Fs-settle after a GameID card switch (the 0x8 devctl re-mounts the card; on Gen2 the busy bit
     // can clear before the filesystem surface is back).
     void settleDeviceFs(const char *mmceRoot);
-    void settleAfterSwitch(const char *gameDevice);
 
     // *start: see waitSwapDoneOn; NULL for a single look.
     int waitCardReady(const char *device, int *start);
 
     MmceSlotState slots[MMCE_MODE_COUNT] = {};
-    int modLoaded = 0;            // latched by loadModules; read by sendGameID's arm check
-    int gameIdTargetMask = 0;     // bit N = GameID 0x8 was sent to mmceN:/ on this launch
-    int gameIdSwitchSeenMask = 0; // bit N = mmceN:/ was seen switching for our GameID send
+    int modLoaded = 0;        // latched by loadModules; read by sendGameID's arm check
+    int gameIdTargetMask = 0; // slots notified by this launch
 };
 
 extern MmceSupport gMmceSupport;
